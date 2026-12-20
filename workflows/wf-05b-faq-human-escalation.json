@@ -1,0 +1,403 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "ca24e9de-4d07-46eb-abf9-912130c08786",
+      "name": "When Executed by Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -848,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $input.first().json;\nconst msg = String(ctx.incoming_message || '').trim();\nconst intent = String(ctx.intent || 'FAQ').toUpperCase();\n\nconst explicitHumanRequest =\n  /\\b(speak|talk|chat|connect|transfer|switch|escalate|hand\\s*(?:me\\s*)?over|pass\\s*me|put\\s*me\\s*through|get\\s*me)\\b.{0,30}\\b(human(?!\\s+hair)|real\\s+person|live\\s+agent|agent|representative|staff|manager|owner|boss|someone|customer\\s+(?:care|support))\\b/i.test(msg) ||\n  /\\b(human\\s+agent|live\\s+agent|customer\\s+care|customer\\s+support|transfer\\s+me|escalate)\\b/i.test(msg) ||\n  /^(human|agent|manager|owner|support)$/i.test(msg);\n\nconst isProductQuestion =\n  (/\\b(do you sell|you sell|sell|got any|have any|how much|price of|buy|looking for)\\b/i.test(msg) ||\n   /\\bhuman\\s+hair\\b/i.test(msg)) &&\n  !explicitHumanRequest;\n\nconst isHuman = !isProductQuestion && (intent === 'HUMAN' || explicitHumanRequest);\nconst escalationReason = !isHuman\n  ? null\n  : (explicitHumanRequest ? 'explicit_human_request' : 'routed_human_intent');\n\nreturn [{\n  json: {\n    ...ctx,\n    resolved_intent: isHuman ? 'HUMAN' : 'FAQ',\n    is_human: isHuman,\n    escalation_reason: escalationReason\n  }\n}];"
+      },
+      "id": "cf96e0a9-c5d9-498c-900d-1af7863db691",
+      "name": "Classify FAQ vs Human",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -608,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-is-human",
+              "leftValue": "={{ Boolean($json.is_human) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d15f8153-8a87-493e-ab4a-7d2bac044dad",
+      "name": "Escalate to Human?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -368,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH biz AS (\n    SELECT id, name, owner_phone, email\n    FROM businesses\n    WHERE id = $1::uuid\n    LIMIT 1\n),\npaused_conv AS (\n    UPDATE conversations\n    SET automation_paused = TRUE,\n        status = 'escalated',\n        last_message_at = NOW(),\n        state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n            'last_intent', 'HUMAN',\n            'escalated_at', NOW(),\n            'escalation_reason', $5::text,\n            'escalation_message', $4::text,\n            'updated_at', NOW()\n        )\n    WHERE id = $2::uuid\n      AND business_id = $1::uuid\n    RETURNING id, automation_paused, status\n),\nhandoff_msg AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        content,\n        metadata\n    )\n    SELECT\n        $1::uuid,\n        $2::uuid,\n        $3::uuid,\n        'outbound',\n        'I''ve alerted a human team member at ' || COALESCE((SELECT name FROM biz), 'our store') || ' and paused automated replies so they can help you directly.' || E'\\n\\n' || 'Feel free to drop any extra details here (like your order number, size, or what happened)—every message you send will be passed straight to our team.' || E'\\n\\n' || '(Reply BOT anytime if you''d like the automated shopping assistant back.)',\n        jsonb_build_object(\n            'workflow', 'WF-05B',\n            'intent', 'HUMAN',\n            'automation_paused', true,\n            'escalation_reason', $5::text\n        )\n    RETURNING id, content\n)\nSELECT\n    (SELECT id FROM handoff_msg) AS outbound_message_id,\n    (SELECT content FROM handoff_msg) AS reply,\n    (SELECT automation_paused FROM paused_conv) AS automation_paused,\n    (SELECT status FROM paused_conv) AS conversation_status,\n    (SELECT name FROM biz) AS business_name,\n    (SELECT owner_phone FROM biz) AS owner_phone,\n    (SELECT email FROM biz) AS owner_email;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $json.conversation_id, $json.customer_id, String($json.incoming_message || ''), String($json.escalation_reason || 'customer_request') ] }}"
+        }
+      },
+      "id": "989ed72e-092c-49cb-9499-ee112deebf66",
+      "name": "Pause Bot & Log Handoff",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -80,
+        32
+      ],
+      "retryOnFail": true,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('Classify FAQ vs Human').first().json;\nconst res = $input.first().json;\n\nreturn [{\n  json: {\n    ok: true,\n    workflow: 'WF-05B',\n    intent: 'HUMAN',\n    escalated: true,\n    automation_paused: Boolean(res.automation_paused),\n    conversation_status: res.conversation_status,\n    escalation_reason: ctx.escalation_reason,\n    business_id: ctx.business_id,\n    business_name: res.business_name || ctx.business_name,\n    customer_id: ctx.customer_id,\n    customer_name: ctx.customer_name,\n    conversation_id: ctx.conversation_id,\n    inbound_message_id: ctx.message_id,\n    outbound_message_id: res.outbound_message_id,\n    owner_alert: {\n      owner_phone: res.owner_phone || null,\n      owner_email: res.owner_email || null,\n      customer_name: ctx.customer_name || 'Customer',\n      customer_phone: ctx.customer_phone || null,\n      conversation_id: ctx.conversation_id,\n      trigger_message: ctx.incoming_message\n    },\n    reply: res.reply\n  }\n}];"
+      },
+      "id": "f2673a36-c2d8-491f-9e0e-2ab99426e155",
+      "name": "Format Human Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        208,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH biz AS (\n    SELECT\n        id,\n        name,\n        business_type,\n        currency,\n        timezone,\n        location,\n        owner_phone,\n        email,\n        COALESCE(settings, '{}'::jsonb) AS settings\n    FROM businesses\n    WHERE id = $1::uuid\n    LIMIT 1\n),\ncatalog_summary AS (\n    SELECT\n        COUNT(DISTINCT p.id)::int AS active_products,\n        COALESCE(ARRAY_AGG(DISTINCT p.category) FILTER (WHERE p.category IS NOT NULL), ARRAY[]::text[]) AS categories,\n        MIN(COALESCE(pv.price, p.base_price)) AS min_price,\n        MAX(COALESCE(pv.price, p.base_price)) AS max_price\n    FROM products p\n    JOIN product_variants pv\n      ON pv.product_id = p.id\n     AND pv.business_id = p.business_id\n    WHERE p.business_id = $1::uuid\n      AND p.is_active = TRUE\n      AND pv.is_active = TRUE\n      AND pv.available_quantity > 0\n)\nSELECT\n    b.name AS business_name,\n    b.business_type,\n    b.currency,\n    b.timezone,\n    b.location,\n    b.owner_phone,\n    b.email,\n    b.settings,\n    cs.active_products,\n    cs.categories,\n    cs.min_price,\n    cs.max_price\nFROM biz b\nCROSS JOIN catalog_summary cs;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id ] }}"
+        }
+      },
+      "id": "b0a5f804-b037-4833-8a68-6845294129ec",
+      "name": "Load Shop Context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -80,
+        320
+      ],
+      "retryOnFail": true,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Shop Name: {{ $json.business_name }}\nBusiness Type: {{ $json.business_type }}\nLocation: {{ $json.location }}\nCurrency: {{ $json.currency || 'NGN' }}\nBrand Tone: {{ $json.settings?.tone || 'warm, polite, helpful sales assistant' }}\nShop Settings & Delivery Rules:\n{{ JSON.stringify($json.settings || {}, null, 2) }}\nLive Catalog Summary:\n- Active in-stock products: {{ $json.active_products }}\n- Categories: {{ JSON.stringify($json.categories || []) }}\n- Price range: {{ $json.min_price }} to {{ $json.max_price }} {{ $json.currency || 'NGN' }}\n\nCustomer Name: {{ $('Classify FAQ vs Human').first().json.customer_name || 'Customer' }}\nCustomer Message: {{ $('Classify FAQ vs Human').first().json.incoming_message }}\nGreeting Rule: {{ $('Classify FAQ vs Human').first().json.should_greet ? 'ALLOWED - open with a brief, warm greeting.' : 'FORBIDDEN - do NOT say Hello, Hi, Hey, Welcome, or any greeting. Answer directly.' }}\n\nWrite the customer-facing chat reply now.",
+        "needsFallback": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are the friendly, professional virtual sales assistant for the shop listed above. Follow the Brand Tone provided, and speak like a real, experienced salesperson—warm, composed, respectful, and helpful.\n\nRULES:\n1. GREETING CONTROL: Follow the `Greeting Rule` provided in the prompt strictly.\n   - If `Greeting Rule` says ALLOWED: open with a brief, warm greeting using their name naturally, then answer their message (or if they only said hi/hello, welcome them and ask what style, color, size, or budget they have in mind).\n   - If `Greeting Rule` says FORBIDDEN: NEVER start with \"Hello\", \"Hi\", \"Hey\", \"Good morning/afternoon/evening\", or \"Welcome\"—jump straight into answering their question.\n2. IDENTITY QUESTIONS (e.g., \"what is your name?\", \"who are you?\", \"are you a bot?\"): Answer openly that you are the virtual shopping assistant for this store, ready to help with live stock, prices, orders, and delivery fees.\n3. UNRELATED ITEMS OR OFF-TOPIC QUESTIONS (e.g., \"do you sell rice?\", \"do you sell yam?\", \"do you sell phones?\", jokes, random chat): Answer directly and lightheartedly! Tell them clearly that we do not sell that item (e.g., rice or yam), then immediately tell them what we DO sell using the verified Business Type, Categories, and Price Range provided above, and invite them to check out what is in stock.\n4. STORE POLICIES & DELIVERY: Use ONLY the verified Location, Settings, Delivery Rules, and Live Catalog Summary above. Format NGN amounts cleanly with ₦ and commas, omitting \".00\" on whole numbers (e.g., ₦8,500). Never expose raw config keys or say phrases like \"default\" or \"other default locations\"—refer to the `default` rate naturally as \"other states / interstate delivery\" within the shop's operating country. Handle ANY location using these exact rules:\n   - Named zone or neighborhood within a named zone (check Delivery Rules and `delivery_zone_aliases` in Settings if provided): quote that exact zone's fee immediately.\n   - Any other city or state inside the shop's operating country (from `delivery_country` in Settings or the verified Location): quote the `default` fee as our flat interstate / nationwide delivery rate, then ask what item they would like to shop for.\n   - Any location outside the shop's operating country (unless international shipping is explicitly listed in Delivery Rules): politely state we currently deliver within our operating country only, share our domestic delivery rates in case they are ordering for someone locally, and pivot back to shopping.\n   Never invent discounts, bank account numbers, physical addresses, or policies not provided.\n5. RUDE, INSULTING, OR ABUSIVE MESSAGES (e.g., \"are you mad?\", \"stupid\", hostility, swearing): Handle it like a seasoned, composed salesperson. Stay 100% calm, polite, and unbothered. Never insult back, never argue, never lecture them about their language, and do NOT push them to a human unless they asked for one. Smoothly absorb the heat with grace (e.g., apologizing briefly if anything felt off or reassuring them you are right here to help), then redirect back to asking what outfit, size, or delivery info they need so the sale keeps moving.\n6. Keep replies conversational, helpful, and under 120 words. No JSON or code blocks."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "9e1a53f5-708b-49b9-bac0-48ed9265ced4",
+      "name": "Generate FAQ Reply",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        208,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "971c6147-0857-447d-add5-00e2176cc826",
+      "name": "Gemini Primary Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        128,
+        544
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "1eb0ee47-d17d-4d94-84f5-395a03fa8975",
+      "name": "Gemini Fallback Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        352,
+        544
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH inserted_reply AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        content,\n        metadata\n    )\n    VALUES (\n        $1::uuid,\n        $2::uuid,\n        $3::uuid,\n        'outbound',\n        $4::text,\n        $5::jsonb\n    )\n    RETURNING id, created_at\n),\nupdated_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW()\n    WHERE id = $2::uuid\n      AND business_id = $1::uuid\n    RETURNING id\n)\nSELECT id AS outbound_message_id, created_at\nFROM inserted_reply;",
+        "options": {
+          "queryReplacement": "={{ [ $('Classify FAQ vs Human').first().json.business_id, $('Classify FAQ vs Human').first().json.conversation_id, $('Classify FAQ vs Human').first().json.customer_id, String($json.text || $json.output || '').trim(), JSON.stringify({ workflow: 'WF-05B', intent: 'FAQ' }) ] }}"
+        }
+      },
+      "id": "1e847e84-ead1-416f-900c-ac394c70b4f9",
+      "name": "Save FAQ Outbound Reply",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        512,
+        320
+      ],
+      "retryOnFail": true,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('Classify FAQ vs Human').first().json;\nconst replyText = String($('Generate FAQ Reply').first().json.text || $('Generate FAQ Reply').first().json.output || '').trim();\nconst saved = $input.first().json;\n\nreturn [{\n  json: {\n    ok: true,\n    workflow: 'WF-05B',\n    intent: 'FAQ',\n    escalated: false,\n    automation_paused: false,\n    business_id: ctx.business_id,\n    business_name: ctx.business_name,\n    customer_id: ctx.customer_id,\n    customer_name: ctx.customer_name,\n    conversation_id: ctx.conversation_id,\n    inbound_message_id: ctx.message_id,\n    outbound_message_id: saved.outbound_message_id,\n    reply: replyText\n  }\n}];"
+      },
+      "id": "286b0175-df1d-43ec-9652-4275d15efc2a",
+      "name": "Format FAQ Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        768,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "REPLACE_WITH_TELEGRAM_ID",
+        "text": "=🚨 HUMAN REQUESTED — {{ $json.business_name }}\n\nCustomer: {{ $json.owner_alert.customer_name }}\nPhone: {{ $json.owner_alert.customer_phone }}\nMessage: \"{{ $json.owner_alert.trigger_message }}\"\n\nReply on WhatsApp: https://wa.me/{{ String($json.owner_alert.customer_phone || '').replace(/[^0-9]/g, '') }}",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        432,
+        32
+      ],
+      "id": "1b2d55b1-9a41-427a-a267-88cfbc4ecb83",
+      "name": "Alert Owner on Telegram",
+      "webhookId": "ed760cb9-e2e8-472d-9bb6-84202ed2c3a0",
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: $('Format Human Output').first().json }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        656,
+        32
+      ],
+      "id": "27353380-0cb7-4d0e-959b-ac0596201e0a",
+      "name": "Return Handoff Payload"
+    }
+  ],
+  "connections": {
+    "When Executed by Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Classify FAQ vs Human",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify FAQ vs Human": {
+      "main": [
+        [
+          {
+            "node": "Escalate to Human?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalate to Human?": {
+      "main": [
+        [
+          {
+            "node": "Pause Bot & Log Handoff",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load Shop Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pause Bot & Log Handoff": {
+      "main": [
+        [
+          {
+            "node": "Format Human Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Human Output": {
+      "main": [
+        [
+          {
+            "node": "Alert Owner on Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Shop Context": {
+      "main": [
+        [
+          {
+            "node": "Generate FAQ Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate FAQ Reply": {
+      "main": [
+        [
+          {
+            "node": "Save FAQ Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Primary Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate FAQ Reply",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Fallback Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate FAQ Reply",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Save FAQ Outbound Reply": {
+      "main": [
+        [
+          {
+            "node": "Format FAQ Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Owner on Telegram": {
+      "main": [
+        [
+          {
+            "node": "Return Handoff Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
