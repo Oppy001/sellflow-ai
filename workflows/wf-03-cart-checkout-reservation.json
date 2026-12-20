@@ -1,0 +1,648 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "06b4ca2f-fae7-4628-8761-38de6f7bd40f",
+      "name": "When Executed by Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -464,
+        -592
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH conv AS (\n    SELECT COALESCE(state, '{}'::jsonb) AS state\n    FROM conversations\n    WHERE id = $1::uuid\n      AND business_id = $2::uuid\n    LIMIT 1\n),\nlive_variants AS (\n    SELECT\n        p.id AS product_id,\n        p.name AS product_name,\n        p.category,\n        p.currency,\n        pv.id AS variant_id,\n        pv.sku,\n        pv.variant_name,\n        pv.attributes,\n        COALESCE(pv.price, p.base_price) AS unit_price,\n        pv.available_quantity\n    FROM products p\n    JOIN product_variants pv\n      ON pv.product_id = p.id\n     AND pv.business_id = p.business_id\n    WHERE p.business_id = $2::uuid\n      AND p.is_active = TRUE\n      AND pv.is_active = TRUE\n),\npending_order AS (\n    SELECT\n        o.id AS order_id,\n        o.order_number,\n        o.status AS order_status,\n        o.subtotal,\n        o.delivery_fee,\n        o.total_amount,\n        o.currency,\n        o.delivery_address,\n        MIN(ir.expires_at) AS expires_at,\n        TO_CHAR(MIN(ir.expires_at) AT TIME ZONE 'Africa/Lagos', 'FMHH12:MI AM') || ' WAT' AS expires_at_lagos,\n        GREATEST(0, CEIL(EXTRACT(EPOCH FROM (MIN(ir.expires_at) - NOW())) / 60.0))::int AS minutes_remaining,\n        CASE\n            WHEN ((SELECT state->'active_order'->>'order_id' FROM conv) = o.id::text)\n            THEN NULLIF(TRIM((SELECT state->'active_order'->>'payment_url' FROM conv)), '')\n            ELSE NULL\n        END AS payment_url,\n        COALESCE(\n            (SELECT jsonb_agg(jsonb_build_object(\n                'product_id', oi.product_id,\n                'variant_id', oi.variant_id,\n                'product_name', oi.product_name,\n                'variant_name', oi.variant_name,\n                'quantity', oi.quantity,\n                'unit_price', oi.unit_price,\n                'line_total', oi.line_total\n            )) FROM order_items oi\n             WHERE oi.order_id = o.id\n               AND oi.business_id = o.business_id),\n            '[]'::jsonb\n        ) AS items\n    FROM orders o\n    JOIN inventory_reservations ir\n      ON ir.order_id = o.id\n     AND ir.business_id = o.business_id\n    WHERE o.business_id = $2::uuid\n      AND o.customer_id = $3::uuid\n      AND o.status NOT IN ('paid', 'dispatched', 'completed', 'delivered', 'cancelled', 'expired', 'refunded')\n      AND ir.status NOT IN ('released', 'expired', 'cancelled', 'committed', 'converted')\n      AND ir.expires_at > NOW()\n    GROUP BY o.id\n    ORDER BY o.created_at DESC\n    LIMIT 1\n)\nSELECT\n    COALESCE((SELECT state FROM conv), '{}'::jsonb) AS conversation_state,\n    COALESCE(\n        (SELECT jsonb_agg(to_jsonb(lv)) FROM live_variants lv),\n        '[]'::jsonb\n    ) AS live_catalog,\n    (SELECT to_jsonb(po) FROM pending_order po) AS active_pending_order;",
+        "options": {
+          "queryReplacement": "={{ [ $json.conversation_id, $json.business_id, $json.customer_id ] }}"
+        }
+      },
+      "id": "4837b922-c1cd-4508-b861-f8bbe8825103",
+      "name": "Load State & Live Catalog",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -240,
+        -592
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('When Executed by Another Workflow').first().json;\nconst db = $input.first().json;\nconst state = (db.conversation_state && typeof db.conversation_state === 'object') ? db.conversation_state : {};\nconst liveCatalog = Array.isArray(db.live_catalog) ? db.live_catalog : [];\nconst shownOptions = Array.isArray(state.last_shown_options) ? state.last_shown_options : [];\nconst lastMatchType = state.last_search?.match_type || null;\nconst entities = (ctx.entities && typeof ctx.entities === 'object') ? ctx.entities : {};\nconst msg = String(ctx.incoming_message || '').trim();\nconst msgLower = msg.toLowerCase();\nconst settings = (ctx.business_settings && typeof ctx.business_settings === 'object') ? ctx.business_settings : {};\nconst deliveryRules = (settings.delivery_rules && typeof settings.delivery_rules === 'object') ? settings.delivery_rules : { default: 6000 };\nconst deliveryCountry = String(settings.delivery_country || 'Nigeria').trim();\nconst defaultFee = Number(deliveryRules.default ?? 6000);\nconst reservationMinutes = Number(settings.reservation_minutes) || 30;\nconst currency = ctx.currency || 'NGN';\n\nconst liveByVariantId = new Map();\nfor (const v of liveCatalog) {\n  liveByVariantId.set(String(v.variant_id), v);\n}\n\nconst pendingOrder = (db.active_pending_order && typeof db.active_pending_order === 'object')\n  ? db.active_pending_order\n  : null;\n\nlet cart = Array.isArray(state.cart) ? state.cart.map(item => ({ ...item })) : [];\nlet stockIssue = null;\nlet action = 'view_cart';\nlet resolvedVariant = null;\nlet cancelOrderId = null;\nlet pendingVariantChoices = null;\n\nconst isClearCmd = /\\b(clear|empty|reset)\\b.*\\bcart\\b/i.test(msgLower);\nconst isRemoveCmd = /\\b(remove|delete|drop)\\b/i.test(msgLower);\nconst isCancelOrderCmd =\n  Boolean(pendingOrder && pendingOrder.order_id) &&\n  (Boolean(entities.cancel_order) ||\n    /\\b(cancel|void|abort)\\b/i.test(msgLower) ||\n    (/\\b(drop|remove)\\b/i.test(msgLower) && /\\b(order|hold|reservation|pending|unpaid|it|that|this|one)\\b/i.test(msgLower)));\n\nconst isSelectAll =\n  /\\b(all(\\s+of\\s+(them|it|those|these))?|both(\\s+of\\s+(them|those|these))?|everything|every\\s+item|all\\s+items|all\\s+options|same\\s+(?:items?|ones?|details?)|reorder)\\b/i.test(msgLower);\n\nfunction escapeRegex(str) {\n  return String(str).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n}\n\nfunction hasWholePhrase(text, phrase) {\n  return new RegExp('\\\\b' + escapeRegex(phrase).replace(/\\s+/g, '\\\\s+') + '\\\\b', 'i').test(text);\n}\n\nfunction parseOptionNumbers() {\n  // Never treat a size reply (e.g. \"Size 42\" or \"42\") as an option number\n  const isExplicitSizeMsg = /^\\s*(?:size\\s*)?\\d{2}\\s*$/i.test(msgLower) || /\\bsize\\s*\\d+\\b/i.test(msgLower);\n  if (isExplicitSizeMsg && !/\\b(?:option|opt|number|no\\.?|#)\\s*\\d+\\b/i.test(msgLower)) {\n    return [];\n  }\n\n  const maxValidOption = shownOptions.length > 0\n    ? Math.max(...shownOptions.map(o => Number(o.option_number) || 0))\n    : 0;\n\n  const nums = [];\n  const pushNum = (val) => {\n    const m = String(val ?? '').match(/\\d+/);\n    if (!m) return;\n    const n = Number(m[0]);\n    if (Number.isInteger(n) && n > 0 && n <= maxValidOption && !nums.includes(n)) {\n      nums.push(n);\n    }\n  };\n\n  if (Array.isArray(entities.selected_options)) {\n    for (const item of entities.selected_options) {\n      pushNum(item);\n    }\n  }\n\n  if (entities.selected_option !== null && entities.selected_option !== undefined) {\n    pushNum(entities.selected_option);\n  }\n\n  if (nums.length > 0) return nums;\n\n  const optMatch = msgLower.match(/\\b(?:option|opt|number|no\\.?|#)\\s*(\\d+)\\b/i);\n  if (optMatch) {\n    pushNum(optMatch[1]);\n    return nums;\n  }\n\n  const bareNumMatch = msgLower.match(/^(\\d+)$/);\n  if (bareNumMatch && shownOptions.length > 0) {\n    pushNum(bareNumMatch[1]);\n    return nums;\n  }\n\n  const ordMap = { first: 1, '1st': 1, second: 2, '2nd': 2, third: 3, '3rd': 3, fourth: 4, '4th': 4, fifth: 5, '5th': 5 };\n  for (const [word, num] of Object.entries(ordMap)) {\n    if (new RegExp('\\\\b' + word + '\\\\b', 'i').test(msgLower)) {\n      pushNum(num);\n      return nums;\n    }\n  }\n\n  return nums;\n}\n\nconst parsedOptionNumbers = parseOptionNumbers();\nconst optNum = parsedOptionNumbers.length > 0 ? parsedOptionNumbers[0] : null;\n\nlet requestedOptionNumbers = [];\nif (parsedOptionNumbers.length > 0) {\n  requestedOptionNumbers = parsedOptionNumbers;\n} else if (isSelectAll && shownOptions.length > 0 && !isRemoveCmd) {\n  requestedOptionNumbers = [...new Set(\n    shownOptions\n      .map(o => Number(o.option_number))\n      .filter(n => Number.isInteger(n) && n > 0)\n  )];\n}\n\nfunction matchVariantsInList(list, spec) {\n  const wantName = spec.product_name ? String(spec.product_name).toLowerCase().replace(/\\b(in\\s+)?size\\s*[a-z0-9]+\\b/gi, '').trim() : null;\n  const wantSize = spec.size ? String(spec.size).toLowerCase().replace(/^size\\s*/i, '').trim() : null;\n  const wantColor = spec.color ? String(spec.color).toLowerCase().trim() : null;\n\n  return list.filter(item => {\n    const name = String(item.product_name || '').toLowerCase();\n    const vname = String(item.variant_name || '').toLowerCase();\n    const attrs = JSON.stringify(item.attributes || {}).toLowerCase();\n    const okName = !wantName || wantName.split(/\\s+/).every(w => w.length <= 1 || name.includes(w));\n    const okSize = !wantSize || new RegExp('(^|[^a-z0-9])' + escapeRegex(wantSize) + '([^a-z0-9]|$)', 'i').test(vname) || attrs.includes('\"' + wantSize + '\"');\n    const okColor = !wantColor || name.includes(wantColor) || vname.includes(wantColor) || attrs.includes(wantColor);\n    return okName && okSize && okColor;\n  });\n}\n\nfunction resolveOptionSelection(opt, explicitSize, explicitColor) {\n  const productVariants = liveCatalog.filter(\n    v => String(v.product_id) === String(opt.product_id) && Number(v.available_quantity) > 0\n  );\n\n  // If last view was paginated_list (grouped by product) and product has multiple variants\n  if (lastMatchType === 'paginated_list' && productVariants.length > 1) {\n    const narrowed = matchVariantsInList(productVariants, {\n      product_name: null,\n      size: explicitSize,\n      color: explicitColor\n    });\n    if (narrowed.length === 1) {\n      return { variant: narrowed[0], choices: null };\n    }\n    return {\n      variant: null,\n      choices: {\n        product_id: opt.product_id,\n        product_name: opt.product_name,\n        variants: (narrowed.length > 1 ? narrowed : productVariants).map(v => ({\n          variant_id: v.variant_id,\n          variant_name: v.variant_name,\n          unit_price: Number(v.unit_price),\n          available_quantity: Number(v.available_quantity)\n        }))\n      }\n    };\n  }\n\n  const direct = liveByVariantId.get(String(opt.variant_id));\n  return { variant: direct || productVariants[0] || null, choices: null };\n}\n\nfunction resolveVariantsFromEntities() {\n  const specs = (Array.isArray(entities.items) && entities.items.length > 0)\n    ? entities.items\n    : ((entities.product_name || entities.size || entities.color)\n        ? [{ product_name: entities.product_name, size: entities.size, color: entities.color, quantity: entities.quantity }]\n        : []);\n\n  const results = [];\n  for (const spec of specs) {\n    const qty = Math.max(1, Number(spec.quantity) || Number(entities.quantity) || 1);\n    const fromShown = matchVariantsInList(shownOptions, spec);\n    if (fromShown.length === 1 && lastMatchType !== 'paginated_list' && liveByVariantId.has(String(fromShown[0].variant_id))) {\n      results.push({ variant: liveByVariantId.get(String(fromShown[0].variant_id)), quantity: qty, choices: null });\n      continue;\n    }\n    const fromCatalog = matchVariantsInList(liveCatalog.filter(v => Number(v.available_quantity) > 0), spec);\n    if (fromCatalog.length === 1) {\n      results.push({ variant: fromCatalog[0], quantity: qty, choices: null });\n    } else if (fromCatalog.length > 1 && spec.product_name) {\n      results.push({\n        variant: null,\n        quantity: qty,\n        choices: {\n          product_id: fromCatalog[0].product_id,\n          product_name: fromCatalog[0].product_name,\n          variants: fromCatalog.map(v => ({\n            variant_id: v.variant_id,\n            variant_name: v.variant_name,\n            unit_price: Number(v.unit_price),\n            available_quantity: Number(v.available_quantity)\n          }))\n        }\n      });\n    }\n  }\n  return results;\n}\n\nfunction addVariantToCart(variant, qtyToAdd) {\n  const avail = Number(variant.available_quantity) || 0;\n  const existing = cart.find(c => String(c.variant_id) === String(variant.variant_id));\n  const targetQty = existing ? existing.quantity + qtyToAdd : qtyToAdd;\n  if (avail < targetQty) {\n    return `${variant.product_name} (${variant.variant_name}) only has ${avail} available right now.`;\n  }\n  const unitPrice = Number(variant.unit_price);\n  if (existing) {\n    existing.quantity = targetQty;\n    existing.unit_price = unitPrice;\n    existing.line_total = unitPrice * targetQty;\n  } else {\n    cart.push({\n      product_id: variant.product_id,\n      variant_id: variant.variant_id,\n      sku: variant.sku,\n      product_name: variant.product_name,\n      variant_name: variant.variant_name,\n      quantity: targetQty,\n      unit_price: unitPrice,\n      line_total: unitPrice * targetQty\n    });\n  }\n  return null;\n}\n\nfunction buildZoneAliases() {\n  const fromSettings = (settings.delivery_zone_aliases && typeof settings.delivery_zone_aliases === 'object')\n    ? settings.delivery_zone_aliases\n    : null;\n\n  if (fromSettings && Object.keys(fromSettings).length > 0) {\n    return fromSettings;\n  }\n\n  return {\n    'Lagos Island': [\n      'lagos island', 'victoria island', 'banana island', 'island', 'lekki', 'vi',\n      'ikoyi', 'ajah', 'chevron', 'oniru', 'sangotedo', 'vgc', 'ikate', 'osapa', 'marina'\n    ],\n    'Lagos Mainland': [\n      'lagos mainland', 'mainland', 'ikeja', 'yaba', 'surulere', 'gbagada', 'maryland',\n      'festac', 'ogba', 'oshodi', 'mushin', 'ojota', 'alimosho', 'magodo', 'anthony',\n      'ikorodu', 'agege', 'ketu', 'ilupeju', 'isolo', 'egbeda'\n    ],\n    'Abuja': [\n      'abuja', 'fct', 'wuse', 'maitama', 'garki', 'gwarinpa', 'asokoro', 'jabi', 'lugbe', 'utako', 'kubwa'\n    ]\n  };\n}\n\nfunction resolveDelivery(rawArea) {\n  const invalidAreas = /^(my\\s+)?(cart|bag|basket|order|list|it|this|that)$/i;\n  const zoneAliases = buildZoneAliases();\n  const hasInternationalRule = Object.keys(deliveryRules).some(k => /international|overseas|worldwide/i.test(k));\n\n  const internationalLocations = [\n    'london', 'uk', 'united kingdom', 'england', 'manchester', 'birmingham', 'scotland',\n    'usa', 'united states', 'america', 'new york', 'atlanta', 'houston', 'texas', 'california', 'chicago',\n    'canada', 'toronto', 'ontario', 'vancouver', 'calgary',\n    'ghana', 'accra', 'kumasi', 'south africa', 'johannesburg', 'cape town', 'kenya', 'nairobi',\n    'dubai', 'uae', 'abu dhabi', 'qatar', 'doha',\n    'france', 'paris', 'germany', 'berlin', 'italy', 'spain', 'netherlands', 'ireland', 'dublin',\n    'australia', 'sydney', 'china', 'india', 'europe'\n  ];\n\n  const otherNigerianLocations = [\n    'onitsha', 'ibadan', 'port harcourt', 'ph', 'kano', 'enugu', 'kaduna', 'benin', 'benin city',\n    'warri', 'asaba', 'owerri', 'uyo', 'calabar', 'abeokuta', 'akure', 'ilorin', 'jos', 'osogbo',\n    'ado ekiti', 'ekiti', 'awka', 'aba', 'umuahia', 'abakaliki', 'makurdi', 'lokoja', 'minna',\n    'sokoto', 'maiduguri', 'yola', 'bauchi', 'gombe', 'zaria', 'ife', 'ile-ife', 'ogbomoso',\n    'sagamu', 'ota', 'sango ota', 'mowe', 'ibafo', 'anambra', 'rivers', 'oyo', 'ogun', 'ondo',\n    'osun', 'edo', 'delta', 'imo', 'abia', 'ebonyi', 'akwa ibom', 'cross river', 'kwara', 'kogi',\n    'benue', 'plateau', 'niger', 'nasarawa', 'katsina', 'kebbi', 'zamfara', 'jigawa', 'yobe',\n    'borno', 'adamawa', 'taraba', 'bayelsa', 'yenagoa', 'lafia', 'gusau', 'jalingo', 'dutse', 'birnin kebbi'\n  ];\n\n  let areaText = rawArea ? String(rawArea).trim() : '';\n  if (invalidAreas.test(areaText)) areaText = '';\n\n  if (!areaText) {\n    const m = msg.match(/\\b(?:deliver(?:y)?\\s+(?:to|in|at)|ship\\s+(?:to|in)|send\\s+to|location\\s*(?:is|:)?|address\\s*(?:is|:)?)\\s+([A-Za-z0-9\\s,-]{2,50})/i);\n    if (m) {\n      areaText = m[1]\n        .replace(/\\b(please|pls|now|today|asap|ready|to pay).*$/i, '')\n        .replace(/[,.;:\\-\\s]+$/, '')\n        .trim();\n    }\n  }\n\n  if (!areaText) {\n    const allKnown = [\n      ...Object.keys(deliveryRules).filter(k => k.toLowerCase() !== 'default'),\n      ...Object.values(zoneAliases).flat(),\n      ...(deliveryCountry.toLowerCase() === 'nigeria' ? otherNigerianLocations : []),\n      ...(!hasInternationalRule ? internationalLocations : [])\n    ].sort((a, b) => b.length - a.length);\n\n    const hit = allKnown.find(a => hasWholePhrase(msgLower, a));\n    if (hit) areaText = hit.replace(/\\b\\w/g, c => c.toUpperCase());\n  }\n\n  if (!areaText && state.delivery_area && !invalidAreas.test(String(state.delivery_area).trim())) {\n    areaText = String(state.delivery_area).trim();\n  }\n\n  if (!areaText || invalidAreas.test(areaText)) {\n    return { delivery_address: null, delivery_zone: null, delivery_fee: 0, unsupported_location: false, raw_area: null };\n  }\n\n  const lower = areaText.toLowerCase();\n  let matchedZone = null;\n\n  for (const key of Object.keys(deliveryRules)) {\n    if (key.toLowerCase() !== 'default' && hasWholePhrase(lower, key)) {\n      matchedZone = key;\n      break;\n    }\n  }\n\n  if (!matchedZone) {\n    for (const [zoneName, aliases] of Object.entries(zoneAliases)) {\n      if (deliveryRules[zoneName] === undefined || !Array.isArray(aliases)) continue;\n      if (aliases.some(a => hasWholePhrase(lower, a))) {\n        matchedZone = zoneName;\n        break;\n      }\n    }\n  }\n\n  const isKnownDomesticInterstate =\n    deliveryCountry.toLowerCase() === 'nigeria' &&\n    otherNigerianLocations.some(loc => hasWholePhrase(lower, loc));\n\n  const isInternational =\n    !matchedZone &&\n    !isKnownDomesticInterstate &&\n    !hasInternationalRule &&\n    internationalLocations.some(loc => hasWholePhrase(lower, loc));\n\n  if (isInternational) {\n    return {\n      delivery_address: null,\n      delivery_zone: null,\n      delivery_fee: 0,\n      unsupported_location: true,\n      raw_area: areaText\n    };\n  }\n\n  const fee = matchedZone !== null ? Number(deliveryRules[matchedZone]) : defaultFee;\n  const label = matchedZone && !lower.includes(matchedZone.toLowerCase()) ? `${areaText} (${matchedZone})` : areaText;\n  return {\n    delivery_address: label,\n    delivery_zone: matchedZone || 'Interstate Delivery',\n    delivery_fee: fee,\n    unsupported_location: false,\n    raw_area: areaText\n  };\n}\n\nif (isCancelOrderCmd) {\n  action = 'cancel_pending_order';\n  cancelOrderId = pendingOrder.order_id;\n  cart = [];\n} else if (isClearCmd) {\n  cart = [];\n  action = 'cart_cleared';\n} else if (requestedOptionNumbers.length > 0 && !isRemoveCmd) {\n  const reqQty = Math.max(1, Number(entities.quantity) || 1);\n  const issues = [];\n  let addedCount = 0;\n\n  for (const num of requestedOptionNumbers) {\n    const opt = shownOptions.find(o => Number(o.option_number) === num);\n    if (!opt) continue;\n    const picked = resolveOptionSelection(opt, entities.size, entities.color);\n    if (picked.choices) {\n      pendingVariantChoices = picked.choices;\n      continue;\n    }\n    if (!picked.variant) continue;\n    resolvedVariant = picked.variant;\n    const err = addVariantToCart(picked.variant, reqQty);\n    if (err) {\n      issues.push(err);\n    } else {\n      addedCount += 1;\n    }\n  }\n\n  if (addedCount > 0) {\n    action = 'added_to_cart';\n    if (issues.length > 0) stockIssue = issues.join(' ');\n  } else if (pendingVariantChoices) {\n    action = 'select_variant';\n  } else {\n    action = 'insufficient_stock';\n    stockIssue = issues.join(' ') || 'None of the selected items are currently available.';\n  }\n} else {\n  const resolvedList = resolveVariantsFromEntities();\n\n  if (isRemoveCmd && resolvedList.length > 0 && resolvedList[0].variant) {\n    resolvedVariant = resolvedList[0].variant;\n    cart = cart.filter(c => String(c.variant_id) !== String(resolvedVariant.variant_id));\n    action = 'item_removed';\n  } else if (resolvedList.length > 0) {\n    const issues = [];\n    let addedCount = 0;\n\n    for (const entry of resolvedList) {\n      if (entry.choices) {\n        pendingVariantChoices = entry.choices;\n        continue;\n      }\n      if (!entry.variant) continue;\n      resolvedVariant = entry.variant;\n      const err = addVariantToCart(entry.variant, entry.quantity);\n      if (err) {\n        issues.push(err);\n      } else {\n        addedCount += 1;\n      }\n    }\n\n    if (addedCount > 0) {\n      action = 'added_to_cart';\n      if (issues.length > 0) stockIssue = issues.join(' ');\n    } else if (pendingVariantChoices) {\n      action = 'select_variant';\n    } else if (issues.length > 0) {\n      stockIssue = issues.join(' ');\n      action = 'insufficient_stock';\n    }\n  }\n}\n\n// Refresh all cart items against live prices & stock\ncart = cart.map(item => {\n  const live = liveByVariantId.get(String(item.variant_id));\n  const unitPrice = live ? Number(live.unit_price) : Number(item.unit_price);\n  const qty = Number(item.quantity) || 1;\n  return {\n    ...item,\n    unit_price: unitPrice,\n    line_total: unitPrice * qty,\n    available_quantity: live ? Number(live.available_quantity) : 0\n  };\n});\n\nconst delivery = resolveDelivery(entities.delivery_area);\nconst subtotal = cart.reduce((sum, i) => sum + Number(i.line_total || 0), 0);\nconst deliveryFee = (cart.length > 0 && delivery.delivery_address) ? delivery.delivery_fee : 0;\nconst totalAmount = subtotal + deliveryFee;\n\nconst hasProductEntity = Boolean(\n  entities.product_name ||\n  (Array.isArray(entities.items) && entities.items.length > 0) ||\n  entities.size ||\n  entities.color ||\n  optNum !== null ||\n  requestedOptionNumbers.length > 0\n);\nconst isPaymentLinkAsk = /\\b(payment\\s*link|paymet\\s*link|pay\\s*link|link\\s*to\\s*pay|pay\\s*now|haven'?t\\s*paid|havent\\s*pay|previous|pending|unpaid|checkout|pay)\\b/i.test(msgLower);\n\nconst hasCheckoutCue = ctx.intent === 'CHECKOUT' || /\\b(checkout|pay|payment|reserve|order|deliver|delivery|book|hold|take|buy)\\b/i.test(msgLower);\nconst shouldCheckout = action !== 'cancel_pending_order' && action !== 'select_variant' && !stockIssue && !delivery.unsupported_location && !isClearCmd && !isRemoveCmd && cart.length > 0 && Boolean(delivery.delivery_address) && hasCheckoutCue;\n\nif (action === 'cancel_pending_order' || action === 'select_variant') {\n  // Keep action as-is\n} else if (delivery.unsupported_location && !stockIssue) {\n  action = 'unsupported_delivery_location';\n  stockIssue = `We currently deliver within ${deliveryCountry} only, so we cannot ship to ${delivery.raw_area}. Please provide a delivery address within ${deliveryCountry} to complete your order.`;\n} else if (shouldCheckout) {\n  action = 'checkout';\n} else if (!stockIssue && !isClearCmd && !isRemoveCmd && cart.length === 0 && !resolvedVariant && pendingOrder && (!hasProductEntity || isPaymentLinkAsk)) {\n  action = 'resend_payment_link';\n} else if (!stockIssue && cart.length === 0 && action === 'view_cart') {\n  action = 'clarify_item';\n} else if (!stockIssue && !isRemoveCmd && !isClearCmd && cart.length > 0 && !delivery.delivery_address) {\n  action = 'need_delivery_area';\n}\n\nreturn [{\n  json: {\n    action,\n    cancel_order_id: cancelOrderId,\n    cancelled_order_number: action === 'cancel_pending_order' && pendingOrder ? pendingOrder.order_number : null,\n    should_checkout: shouldCheckout,\n    stock_issue: stockIssue,\n    pending_variant_choices: pendingVariantChoices,\n    cart,\n    subtotal: action === 'resend_payment_link' ? Number(pendingOrder.subtotal || 0) : subtotal,\n    delivery_fee: action === 'resend_payment_link' ? Number(pendingOrder.delivery_fee || 0) : deliveryFee,\n    total_amount: action === 'resend_payment_link' ? Number(pendingOrder.total_amount || 0) : totalAmount,\n    currency: action === 'resend_payment_link' ? (pendingOrder.currency || currency) : currency,\n    delivery_address: action === 'resend_payment_link' ? (pendingOrder.delivery_address || delivery.delivery_address) : delivery.delivery_address,\n    delivery_zone: delivery.delivery_zone,\n    reservation_minutes: reservationMinutes,\n    active_pending_order: action === 'resend_payment_link' ? pendingOrder : null\n  }\n}];"
+      },
+      "id": "677eda27-7254-4ca1-87c5-3ffdb32ac538",
+      "name": "Resolve Cart & Checkout Action",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -16,
+        -592
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-should-checkout",
+              "leftValue": "={{ Boolean($json.should_checkout) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6a362f04-816d-4e78-b49d-c5f690fcff7b",
+      "name": "Ready to Reserve Order?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        -288
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH new_order AS (\n    INSERT INTO orders (\n        business_id,\n        order_number,\n        customer_id,\n        subtotal,\n        delivery_fee,\n        total_amount,\n        currency,\n        delivery_address\n    )\n    VALUES (\n        $1::uuid,\n        'ORD-' || TO_CHAR(NOW() AT TIME ZONE 'Africa/Lagos', 'YYMMDD') || '-' || UPPER(SUBSTRING(gen_random_uuid()::text, 1, 6)),\n        $2::uuid,\n        $3::numeric,\n        $4::numeric,\n        $5::numeric,\n        $6::text,\n        $7::text\n    )\n    RETURNING id, order_number, status, subtotal, delivery_fee, total_amount, currency, delivery_address, created_at\n),\ninserted_items AS (\n    INSERT INTO order_items (\n        business_id,\n        order_id,\n        product_id,\n        variant_id,\n        product_name,\n        variant_name,\n        quantity,\n        unit_price,\n        line_total\n    )\n    SELECT\n        $1::uuid,\n        o.id,\n        (item->>'product_id')::uuid,\n        (item->>'variant_id')::uuid,\n        item->>'product_name',\n        item->>'variant_name',\n        (item->>'quantity')::int,\n        (item->>'unit_price')::numeric,\n        (item->>'line_total')::numeric\n    FROM new_order o\n    CROSS JOIN jsonb_array_elements($8::jsonb) AS item\n    RETURNING id, product_id, variant_id, product_name, variant_name, quantity, unit_price, line_total\n)\nSELECT\n    o.id AS order_id,\n    o.order_number,\n    o.status AS order_status,\n    o.subtotal,\n    o.delivery_fee,\n    o.total_amount,\n    o.currency,\n    o.delivery_address,\n    o.created_at,\n    COALESCE(\n        (SELECT jsonb_agg(to_jsonb(ii)) FROM inserted_items ii),\n        '[]'::jsonb\n    ) AS items\nFROM new_order o;",
+        "options": {
+          "queryReplacement": "={{ [ $('When Executed by Another Workflow').first().json.business_id, $('When Executed by Another Workflow').first().json.customer_id, $json.subtotal, $json.delivery_fee, $json.total_amount, $json.currency, $json.delivery_address, JSON.stringify($json.cart) ] }}"
+        }
+      },
+      "id": "54a5462f-032f-4b3e-91fd-7ab9467b64c7",
+      "name": "Create Order & Items",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -16,
+        -384
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH calls AS (\n    SELECT\n        oi.variant_id,\n        oi.product_name,\n        oi.variant_name,\n        oi.quantity,\n        to_jsonb(r) AS reservation_response\n    FROM order_items oi\n    CROSS JOIN LATERAL reserve_variant_stock(\n        $1::uuid,\n        oi.variant_id,\n        $2::uuid,\n        oi.quantity,\n        $3::int\n    ) AS r\n    WHERE oi.business_id = $1::uuid\n      AND oi.order_id = $2::uuid\n)\nSELECT\n    $2::uuid AS order_id,\n    COUNT(*)::int AS attempted_items,\n    COALESCE(jsonb_agg(to_jsonb(calls)), '[]'::jsonb) AS reservation_calls\nFROM calls;",
+        "options": {
+          "queryReplacement": "={{ [ $('When Executed by Another Workflow').first().json.business_id, $json.order_id, $('Resolve Cart & Checkout Action').first().json.reservation_minutes ] }}"
+        }
+      },
+      "id": "a9cca852-84ba-4dec-a8f9-dd597278aa07",
+      "name": "Reserve Stock (30m Hold)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        208,
+        -384
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH expected AS (\n    SELECT COUNT(*)::int AS cnt\n    FROM order_items\n    WHERE business_id = $1::uuid\n      AND order_id = $2::uuid\n),\nactive_holds AS (\n    SELECT\n        ir.id AS reservation_id,\n        ir.variant_id,\n        ir.quantity,\n        ir.status,\n        ir.expires_at\n    FROM inventory_reservations ir\n    WHERE ir.business_id = $1::uuid\n      AND ir.order_id = $2::uuid\n      AND ir.status NOT IN ('released', 'expired', 'cancelled')\n      AND ir.expires_at > NOW()\n),\nsummary AS (\n    SELECT\n        (SELECT cnt FROM expected) AS expected_items,\n        (SELECT COUNT(*)::int FROM active_holds) AS reserved_items,\n        (SELECT MIN(expires_at) FROM active_holds) AS expires_at,\n        COALESCE(\n            (SELECT jsonb_agg(to_jsonb(ah)) FROM active_holds ah),\n            '[]'::jsonb\n        ) AS holds\n),\nconfirmed_flag AS (\n    SELECT\n        s.*,\n        (s.expected_items > 0 AND s.reserved_items = s.expected_items) AS reservation_confirmed\n    FROM summary s\n),\nbiz_info AS (\n    SELECT slug AS business_slug\n    FROM businesses\n    WHERE id = $1::uuid\n    LIMIT 1\n),\ncust_info AS (\n    SELECT\n        COALESCE(\n            NULLIF(TRIM(to_jsonb(c)->>'email'), ''),\n            'customer-' || SUBSTRING($9::text, 1, 8) || '@sellflow.local'\n        ) AS customer_email\n    FROM customers c\n    WHERE c.id = $9::uuid\n      AND c.business_id = $1::uuid\n    LIMIT 1\n),\nupdated_state AS (\n    UPDATE conversations\n    SET state = CASE\n        WHEN (SELECT reservation_confirmed FROM confirmed_flag) THEN\n            COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n                'last_intent', 'CHECKOUT',\n                'cart', '[]'::jsonb,\n                'delivery_area', $4::text,\n                'active_order', jsonb_build_object(\n                    'order_id', $2::uuid,\n                    'order_number', $5::text,\n                    'total_amount', $6::numeric,\n                    'currency', $7::text,\n                    'expires_at', (SELECT expires_at FROM confirmed_flag),\n                    'payment_url', $8::text\n                ),\n                'updated_at', NOW()\n            )\n        ELSE\n            COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n                'last_intent', 'CHECKOUT_FAILED',\n                'updated_at', NOW()\n            )\n    END\n    WHERE id = $3::uuid\n      AND business_id = $1::uuid\n    RETURNING id\n),\nupdated_customer AS (\n    UPDATE customers\n    SET location = COALESCE(NULLIF(TRIM(location), ''), $4::text)\n    WHERE id = $9::uuid\n      AND business_id = $1::uuid\n      AND (SELECT reservation_confirmed FROM confirmed_flag)\n    RETURNING id\n)\nSELECT\n    cf.expected_items,\n    cf.reserved_items,\n    cf.reservation_confirmed,\n    cf.expires_at,\n    CASE\n        WHEN cf.expires_at IS NOT NULL THEN TO_CHAR(cf.expires_at AT TIME ZONE 'Africa/Lagos', 'FMHH12:MI AM') || ' WAT'\n        ELSE NULL\n    END AS expires_at_lagos,\n    cf.holds,\n    COALESCE((SELECT business_slug FROM biz_info), '') AS business_slug,\n    COALESCE((SELECT customer_email FROM cust_info), 'customer@sellflow.local') AS customer_email\nFROM confirmed_flag cf;",
+        "options": {
+          "queryReplacement": "={{ [ $('When Executed by Another Workflow').first().json.business_id, $('Create Order & Items').first().json.order_id, $('When Executed by Another Workflow').first().json.conversation_id, $('Create Order & Items').first().json.delivery_address, $('Create Order & Items').first().json.order_number, $('Create Order & Items').first().json.total_amount, $('Create Order & Items').first().json.currency, 'https://pay.sellflow.local/mock/' + $('Create Order & Items').first().json.order_number + '?order_id=' + $('Create Order & Items').first().json.order_id, $('When Executed by Another Workflow').first().json.customer_id ] }}"
+        }
+      },
+      "id": "cd35ee43-547f-4f8f-a16d-e222deeef883",
+      "name": "Verify Holds & Update State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        432,
+        -384
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE conversations\nSET state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n    'last_intent', 'CART',\n    'cart', $3::jsonb,\n    'delivery_area', NULLIF(TRIM($4::text), ''),\n    'last_cart_action', $5::text,\n    'updated_at', NOW()\n)\nWHERE id = $1::uuid\n  AND business_id = $2::uuid\nRETURNING id AS conversation_id, state;",
+        "options": {
+          "queryReplacement": "={{ [ $('When Executed by Another Workflow').first().json.conversation_id, $('When Executed by Another Workflow').first().json.business_id, JSON.stringify($json.cart || []), String($json.delivery_address || ''), String($json.action || 'cart_updated') ] }}"
+        }
+      },
+      "id": "1a008d05-c4b2-4458-a09f-e5c328afff67",
+      "name": "Save Cart State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        432,
+        -192
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('When Executed by Another Workflow').first().json;\nconst resolved = $('Resolve Cart & Checkout Action').first().json;\n\nif (resolved.should_checkout) {\n  const order = $('Create Order & Items').first().json;\n  const reserveCalls = $('Reserve Stock (30m Hold)').first().json;\n  const verify = $('Verify Holds & Update State').first().json;\n\n  let paystackRes = null;\n  try {\n    const psItems = $('Initialize Paystack Checkout').all();\n    if (psItems && psItems.length > 0) {\n      paystackRes = psItems[0].json;\n    }\n  } catch (e) {\n    paystackRes = null;\n  }\n\n  const livePaystackUrl =\n    paystackRes && paystackRes.status === true && paystackRes.data && paystackRes.data.authorization_url\n      ? String(paystackRes.data.authorization_url).trim()\n      : null;\n\n  const fallbackMockUrl = `https://pay.sellflow.local/mock/${order.order_number}?order_id=${order.order_id}`;\n  const paymentUrl = verify.reservation_confirmed ? (livePaystackUrl || fallbackMockUrl) : null;\n\n  return [{\n    json: {\n      outcome: verify.reservation_confirmed ? 'ORDER_RESERVED' : 'RESERVATION_FAILED',\n      order_id: order.order_id,\n      order_number: order.order_number,\n      reservation_confirmed: Boolean(verify.reservation_confirmed),\n      expires_at: verify.expires_at || null,\n      expires_at_lagos: verify.expires_at_lagos || null,\n      minutes_remaining: verify.reservation_confirmed ? Number(resolved.reservation_minutes || 30) : 0,\n      reservation_minutes: resolved.reservation_minutes,\n      payment_provider: livePaystackUrl ? 'paystack' : 'mock',\n      paystack_reference: livePaystackUrl ? String(paystackRes.data.reference || '') : null,\n      payment_url: paymentUrl,\n      items: order.items || resolved.cart,\n      subtotal: Number(order.subtotal),\n      delivery_fee: Number(order.delivery_fee),\n      total_amount: Number(order.total_amount),\n      currency: order.currency || resolved.currency,\n      delivery_address: order.delivery_address,\n      holds: verify.holds || [],\n      reservation_calls: reserveCalls.reservation_calls || [],\n      stock_issue: verify.reservation_confirmed ? null : 'One or more selected items could not be reserved due to live stock limits.',\n      pending_variant_choices: null\n    }\n  }];\n}\n\nif (resolved.action === 'cancel_pending_order') {\n  let cancelResult = null;\n  try {\n    const cItems = $('Cancel Order & Release Hold').all();\n    if (cItems && cItems.length > 0) {\n      cancelResult = cItems[0].json;\n    }\n  } catch (e) {\n    cancelResult = null;\n  }\n\n  return [{\n    json: {\n      outcome: 'ORDER_CANCELLED',\n      order_id: resolved.cancel_order_id || null,\n      order_number: (cancelResult && cancelResult.cancelled_order_number) || resolved.cancelled_order_number || null,\n      order_cancelled: Boolean(cancelResult && cancelResult.order_cancelled),\n      reservation_confirmed: false,\n      expires_at: null,\n      expires_at_lagos: null,\n      minutes_remaining: null,\n      reservation_minutes: resolved.reservation_minutes,\n      payment_provider: null,\n      paystack_reference: null,\n      payment_url: null,\n      items: [],\n      subtotal: 0,\n      delivery_fee: 0,\n      total_amount: 0,\n      currency: resolved.currency,\n      delivery_address: null,\n      holds: [],\n      reservation_calls: [],\n      stock_issue: null,\n      pending_variant_choices: null\n    }\n  }];\n}\n\nif (resolved.action === 'resend_payment_link' && resolved.active_pending_order) {\n  const po = resolved.active_pending_order;\n  const poUrl = po.payment_url ? String(po.payment_url).trim() : null;\n\n  return [{\n    json: {\n      outcome: 'PENDING_PAYMENT_REMINDER',\n      order_id: po.order_id,\n      order_number: po.order_number,\n      reservation_confirmed: true,\n      expires_at: po.expires_at || null,\n      expires_at_lagos: po.expires_at_lagos || null,\n      minutes_remaining: Number(po.minutes_remaining ?? 0),\n      reservation_minutes: resolved.reservation_minutes,\n      payment_provider: (poUrl && poUrl.includes('paystack.com')) ? 'paystack' : 'mock',\n      paystack_reference: null,\n      payment_url: poUrl,\n      items: Array.isArray(po.items) ? po.items : [],\n      subtotal: Number(po.subtotal || 0),\n      delivery_fee: Number(po.delivery_fee || 0),\n      total_amount: Number(po.total_amount || 0),\n      currency: po.currency || resolved.currency,\n      delivery_address: po.delivery_address || null,\n      holds: [],\n      reservation_calls: [],\n      stock_issue: null,\n      pending_variant_choices: null\n    }\n  }];\n}\n\nreturn [{\n  json: {\n    outcome: resolved.action.toUpperCase(),\n    order_id: null,\n    order_number: null,\n    reservation_confirmed: false,\n    expires_at: null,\n    expires_at_lagos: null,\n    minutes_remaining: null,\n    reservation_minutes: resolved.reservation_minutes,\n    payment_provider: null,\n    paystack_reference: null,\n    payment_url: null,\n    items: resolved.cart,\n    subtotal: Number(resolved.subtotal),\n    delivery_fee: Number(resolved.delivery_fee),\n    total_amount: Number(resolved.total_amount),\n    currency: resolved.currency,\n    delivery_address: resolved.delivery_address,\n    holds: [],\n    reservation_calls: [],\n    stock_issue: resolved.stock_issue,\n    pending_variant_choices: resolved.pending_variant_choices || null\n  }\n}];"
+      },
+      "id": "e6cca909-2894-4984-8126-eb77668ebfee",
+      "name": "Prepare Reply Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1072,
+        -416
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Shop Name: {{ $('When Executed by Another Workflow').first().json.business_name }}\nBrand Tone: {{ $('When Executed by Another Workflow').first().json.business_settings?.tone || 'warm, polite, helpful sales assistant' }}\nCustomer Name: {{ $('When Executed by Another Workflow').first().json.customer_name || 'Customer' }}\nCustomer Message: {{ $('When Executed by Another Workflow').first().json.incoming_message }}\nGreeting Rule: {{ $('When Executed by Another Workflow').first().json.should_greet ? 'ALLOWED - open with a brief, warm greeting.' : 'FORBIDDEN - do NOT say Hello, Hi, Hey, Welcome, or any greeting. Answer directly.' }}\nDelivery Rules: {{ JSON.stringify($('When Executed by Another Workflow').first().json.business_settings?.delivery_rules || {}) }}\n\nVerified Checkout / Cart Result:\n{{ JSON.stringify($json, null, 2) }}\n\nWrite the customer-facing chat reply now.",
+        "needsFallback": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are a sales assistant replying to a customer about their cart or checkout. Follow the Brand Tone provided.\n\nSTRICT RULES (NEVER VIOLATE):\n1. Use ONLY the exact items, quantities, prices, delivery fee, total_amount, order_number, expires_at_lagos, and payment_url from 'Verified Checkout / Cart Result'. Never invent numbers, links, or discounts.\n2. Format NGN amounts with ₦ and commas (e.g., ₦45,000).\n3. If outcome is 'ORDER_RESERVED':\n   - Confirm their order number and itemized breakdown (item + size + quantity, subtotal, delivery fee to delivery_address, and grand total).\n   - Clearly state their stock is held for reservation_minutes minutes until the exact cutoff time (expires_at_lagos).\n   - Include the exact payment_url so they can pay before the deadline.\n3b. If outcome is 'PENDING_PAYMENT_REMINDER':\n   - Confirm they already have an active unpaid order (order_number) with its items, delivery_address, and total_amount.\n   - Clearly state how many minutes remain (minutes_remaining minutes) until expires_at_lagos.\n   - Give them the exact payment_url so they can pay right away. Do NOT ask them what item they want to buy.\n4. If outcome is 'NEED_DELIVERY_AREA':\n   - Confirm what is currently in their cart and the item subtotal.\n   - Ask for their delivery area (mentioning Lagos Mainland, Lagos Island, or Abuja) so you can calculate delivery and lock their item for 30 minutes.\n5. If outcome is 'ADDED_TO_CART':\n   - Confirm the item(s) in their cart, subtotal, delivery fee to delivery_address, and grand total.\n   - Ask if they want to add anything else or reply \"checkout\" to lock their stock for 30 minutes and get their payment link.\n6. If outcome is 'INSUFFICIENT_STOCK' or 'RESERVATION_FAILED':\n   - Politely explain the stock_issue without blaming the customer and invite them to pick another size or style.\n7. If outcome is 'CLARIFY_ITEM':\n   - Politely ask which option number or product + size they would like to add.\n7b. If outcome is 'SELECT_VARIANT':\n   - Confirm the chosen product (`pending_variant_choices.product_name`), list its available sizes/variants and prices from `pending_variant_choices.variants`, and ask which size/variant they would like to add to their cart.\n8. If outcome is 'CART_CLEARED' or 'ITEM_REMOVED':\n   - Confirm the update briefly and ask how you can help next.\n9. GREETING CONTROL: Follow the `Greeting Rule` in the prompt strictly. If ALLOWED, open with a brief, warm greeting. If FORBIDDEN, NEVER start with \"Hello\", \"Hi\", \"Hey\", \"Good morning/afternoon/evening\", or \"Welcome\"—jump straight into the cart or checkout update.\n10. Keep replies warm, clear, and under 150 words. No JSON or code blocks."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "56499d68-2ef3-4897-8bc6-417222085d41",
+      "name": "Generate Checkout Reply",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        688,
+        -64
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "7358a506-720a-48dc-9b30-e783f6243498",
+      "name": "Gemini Primary Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        688,
+        176
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "69915f8b-5255-4993-862d-f15f2e88bad3",
+      "name": "Gemini Fallback Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        816,
+        176
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH inserted_reply AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        content,\n        metadata\n    )\n    VALUES (\n        $1::uuid,\n        $2::uuid,\n        $3::uuid,\n        'outbound',\n        $4::text,\n        $5::jsonb\n    )\n    RETURNING id, created_at\n),\nupdated_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW(),\n        state = CASE\n            WHEN NULLIF($6::text, '') IS NOT NULL AND state ? 'active_order' THEN\n                jsonb_set(state, '{active_order,payment_url}', to_jsonb($6::text), true)\n            ELSE state\n        END\n    WHERE id = $2::uuid\n      AND business_id = $1::uuid\n    RETURNING id\n)\nSELECT id AS outbound_message_id, created_at\nFROM inserted_reply;",
+        "options": {
+          "queryReplacement": "=={{ [ $('When Executed by Another Workflow').first().json.business_id, $('When Executed by Another Workflow').first().json.conversation_id, $('When Executed by Another Workflow').first().json.customer_id, String($json.text || $json.output || '').trim(), JSON.stringify({ workflow: 'WF-03', outcome: $('Prepare Reply Context').first().json.outcome, order_id: $('Prepare Reply Context').first().json.order_id, order_number: $('Prepare Reply Context').first().json.order_number, payment_provider: $('Prepare Reply Context').first().json.payment_provider }), String($('Prepare Reply Context').first().json.payment_url || '') ] }}"
+        }
+      },
+      "id": "3a85fc3f-0703-4f30-b61f-d826f85ba96e",
+      "name": "Save Outbound Reply",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1040,
+        -64
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('When Executed by Another Workflow').first().json;\nconst res = $('Prepare Reply Context').first().json;\nconst replyText = String($('Generate Checkout Reply').first().json.text || $('Generate Checkout Reply').first().json.output || '').trim();\nconst saved = $input.first().json;\n\nreturn [{\n  json: {\n    ok: true,\n    workflow: 'WF-03',\n    intent: ctx.intent,\n    outcome: res.outcome,\n    business_id: ctx.business_id,\n    business_name: ctx.business_name,\n    customer_id: ctx.customer_id,\n    customer_name: ctx.customer_name,\n    conversation_id: ctx.conversation_id,\n    inbound_message_id: ctx.message_id,\n    outbound_message_id: saved.outbound_message_id,\n    order_id: res.order_id,\n    order_number: res.order_number,\n    reservation_confirmed: res.reservation_confirmed,\n    expires_at: res.expires_at,\n    expires_at_lagos: res.expires_at_lagos,\n    payment_url: res.payment_url,\n    items: res.items,\n    subtotal: res.subtotal,\n    delivery_fee: res.delivery_fee,\n    total_amount: res.total_amount,\n    currency: res.currency,\n    delivery_address: res.delivery_address,\n    reply: replyText\n  }\n}];"
+      },
+      "id": "42366b56-5bc5-4052-9a07-472356e30a96",
+      "name": "Format WF-03 Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1264,
+        -64
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-holds-confirmed",
+              "leftValue": "={{ Boolean($json.reservation_confirmed) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2fad3de5-b6f1-4f37-9b7c-5ea3ad27d303",
+      "name": "Holds Confirmed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        624,
+        -416
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.paystack.co/transaction/initialize",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: (/^[^\\s@]+@[^\\s@]+\\.[a-z]{2,}$/i.test(String($('Verify Holds & Update State').first().json.customer_email || '').trim()) && !String($('Verify Holds & Update State').first().json.customer_email || '').trim().toLowerCase().endsWith('.local')) ? String($('Verify Holds & Update State').first().json.customer_email).trim() : ('customer-' + String($('When Executed by Another Workflow').first().json.customer_id || 'guest').replace(/[^a-z0-9]/gi, '').slice(0, 8) + '@yourdomain.com'), amount: Math.round(Number($('Create Order & Items').first().json.total_amount) * 100), currency: $('Create Order & Items').first().json.currency || 'NGN', reference: 'PSK-' + $('Create Order & Items').first().json.order_number + '-' + Date.now().toString(36).toUpperCase(), metadata: { business_id: $('When Executed by Another Workflow').first().json.business_id, business_slug: $('Verify Holds & Update State').first().json.business_slug || 'lagos-fashion-store', order_id: $('Create Order & Items').first().json.order_id, order_number: $('Create Order & Items').first().json.order_number } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "276980bf-8762-4346-877a-1ac057562175",
+      "name": "Initialize Paystack Checkout",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        848,
+        -496
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Paystack Test API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "ea7dc432-5aa0-465d-871b-29a909dc3fff",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "cancel_pending_order",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            },
+            {
+              "id": "7d057d2d-4676-453d-9b48-79c4c216102b",
+              "leftValue": "={{ $json.cancel_order_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        208,
+        -592
+      ],
+      "id": "04e81707-7ea1-4114-8af5-75ef3f8cf372",
+      "name": "Cancel Pending Order?"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH target_order AS (\n    SELECT id, order_number\n    FROM orders\n    WHERE id = $1::uuid\n      AND business_id = $2::uuid\n      AND status NOT IN ('paid', 'dispatched', 'completed', 'delivered', 'cancelled')\n    LIMIT 1\n),\nreleased_holds AS (\n    UPDATE inventory_reservations ir\n    SET status = 'released'\n    FROM target_order o\n    WHERE ir.order_id = o.id\n      AND ir.business_id = $2::uuid\n      AND ir.status NOT IN ('released', 'expired', 'cancelled', 'committed', 'converted')\n    RETURNING ir.variant_id, ir.quantity\n),\nrestored_stock AS (\n    UPDATE product_variants pv\n    SET reserved_quantity = GREATEST(0, COALESCE(pv.reserved_quantity, 0) - rh.qty_sum),\n        updated_at = NOW()\n    FROM (\n        SELECT variant_id, SUM(quantity)::int AS qty_sum\n        FROM released_holds\n        GROUP BY variant_id\n    ) rh\n    WHERE pv.id = rh.variant_id\n      AND pv.business_id = $2::uuid\n    RETURNING pv.id\n),\ncancelled_ord AS (\n    UPDATE orders o\n    SET status = 'cancelled',\n        updated_at = NOW()\n    FROM target_order t\n    WHERE o.id = t.id\n      AND o.business_id = $2::uuid\n    RETURNING o.id, o.order_number, o.status\n),\ncleared_state AS (\n    UPDATE conversations\n    SET state = COALESCE(state, '{}'::jsonb) - 'active_order' || jsonb_build_object(\n        'cart', '[]'::jsonb,\n        'last_intent', 'CANCEL_ORDER',\n        'updated_at', NOW()\n    )\n    WHERE id = $3::uuid\n      AND business_id = $2::uuid\n      AND EXISTS (SELECT 1 FROM cancelled_ord)\n    RETURNING id\n)\nSELECT\n    EXISTS (SELECT 1 FROM cancelled_ord) AS order_cancelled,\n    COALESCE((SELECT order_number FROM cancelled_ord), '') AS cancelled_order_number;",
+        "options": {
+          "queryReplacement": "={{ [ $('Resolve Cart & Checkout Action').first().json.cancel_order_id, $('When Executed by Another Workflow').first().json.business_id, $('When Executed by Another Workflow').first().json.conversation_id ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        432,
+        -592
+      ],
+      "id": "161e5359-bb2a-488e-aac8-b1985e252cd3",
+      "name": "Cancel Order & Release Hold",
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "When Executed by Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Load State & Live Catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load State & Live Catalog": {
+      "main": [
+        [
+          {
+            "node": "Resolve Cart & Checkout Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Cart & Checkout Action": {
+      "main": [
+        [
+          {
+            "node": "Cancel Pending Order?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ready to Reserve Order?": {
+      "main": [
+        [
+          {
+            "node": "Create Order & Items",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Cart State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Order & Items": {
+      "main": [
+        [
+          {
+            "node": "Reserve Stock (30m Hold)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reserve Stock (30m Hold)": {
+      "main": [
+        [
+          {
+            "node": "Verify Holds & Update State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Holds & Update State": {
+      "main": [
+        [
+          {
+            "node": "Holds Confirmed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Cart State": {
+      "main": [
+        [
+          {
+            "node": "Prepare Reply Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Reply Context": {
+      "main": [
+        [
+          {
+            "node": "Generate Checkout Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Checkout Reply": {
+      "main": [
+        [
+          {
+            "node": "Save Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Primary Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate Checkout Reply",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Fallback Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate Checkout Reply",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Save Outbound Reply": {
+      "main": [
+        [
+          {
+            "node": "Format WF-03 Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Holds Confirmed?": {
+      "main": [
+        [
+          {
+            "node": "Initialize Paystack Checkout",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Reply Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Initialize Paystack Checkout": {
+      "main": [
+        [
+          {
+            "node": "Prepare Reply Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cancel Pending Order?": {
+      "main": [
+        [
+          {
+            "node": "Cancel Order & Release Hold",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ready to Reserve Order?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cancel Order & Release Hold": {
+      "main": [
+        [
+          {
+            "node": "Prepare Reply Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
