@@ -1,0 +1,129 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes"
+            }
+          ]
+        }
+      },
+      "id": "005cbe27-319e-4c31-8f32-5aebfb69313b",
+      "name": "Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -32,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT release_expired_reservations() AS released_count;",
+        "options": {}
+      },
+      "id": "9e8315fb-ae95-4397-9092-556066a081c9",
+      "name": "Release Expired Holds",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        208
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH expired_orders AS (\n    UPDATE orders o\n    SET status = 'cancelled',\n        updated_at = NOW()\n    WHERE o.status = 'pending_payment'\n      AND EXISTS (\n          SELECT 1\n          FROM inventory_reservations ir\n          WHERE ir.order_id = o.id\n            AND ir.business_id = o.business_id\n            AND ir.status = 'expired'\n      )\n      AND NOT EXISTS (\n          SELECT 1\n          FROM inventory_reservations ir\n          WHERE ir.order_id = o.id\n            AND ir.business_id = o.business_id\n            AND ir.status IN ('active', 'committed')\n      )\n      AND NOT EXISTS (\n          SELECT 1\n          FROM payments p\n          WHERE p.order_id = o.id\n            AND p.business_id = o.business_id\n            AND p.status = 'verified'\n      )\n    RETURNING o.id, o.business_id, o.customer_id, o.order_number, o.total_amount, o.currency\n),\norder_convs AS (\n    SELECT\n        eo.id AS order_id,\n        eo.business_id,\n        eo.customer_id,\n        eo.order_number,\n        (\n            SELECT c.id\n            FROM conversations c\n            WHERE c.business_id = eo.business_id\n              AND c.customer_id = eo.customer_id\n            ORDER BY c.last_message_at DESC NULLS LAST, c.id DESC\n            LIMIT 1\n        ) AS conversation_id\n    FROM expired_orders eo\n),\ninserted_notices AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        content,\n        metadata\n    )\n    SELECT\n        oc.business_id,\n        oc.conversation_id,\n        oc.customer_id,\n        'outbound',\n        'Heads up: your 30-minute reservation for order ' || oc.order_number || ' has expired because payment was not received in time, so the held item has been returned to live stock. Reply anytime if you would like to check availability and place a fresh order!',\n        jsonb_build_object(\n            'workflow', 'WF-05A',\n            'event', 'reservation_expired',\n            'order_id', oc.order_id,\n            'order_number', oc.order_number\n        )\n    FROM order_convs oc\n    WHERE oc.conversation_id IS NOT NULL\n    RETURNING id\n),\nrestored_variants AS (\n    SELECT DISTINCT\n        pv.id AS variant_id,\n        pv.sku,\n        pv.variant_name,\n        pv.quantity,\n        pv.reserved_quantity,\n        pv.available_quantity\n    FROM product_variants pv\n    JOIN order_items oi\n      ON oi.variant_id = pv.id\n     AND oi.business_id = pv.business_id\n    JOIN expired_orders eo\n      ON eo.id = oi.order_id\n     AND eo.business_id = oi.business_id\n)\nSELECT\n    $1::int AS released_holds,\n    (SELECT COUNT(*)::int FROM expired_orders) AS cancelled_orders_count,\n    COALESCE((SELECT jsonb_agg(order_number) FROM expired_orders), '[]'::jsonb) AS cancelled_orders,\n    (SELECT COUNT(*)::int FROM inserted_notices) AS notices_logged,\n    COALESCE((SELECT jsonb_agg(to_jsonb(rv)) FROM restored_variants rv), '[]'::jsonb) AS restored_stock;",
+        "options": {
+          "queryReplacement": "={{ [ Number($json.released_count || 0) ] }}"
+        }
+      },
+      "id": "69ff3a2f-5c32-4ea4-b4b7-bef2c3707f0a",
+      "name": "Cancel Expired Orders & Log Notice",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        528,
+        208
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH resumed AS (\n    UPDATE conversations\n    SET automation_paused = FALSE,\n        status = 'open',\n        state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n            'auto_resumed_at', NOW(),\n            'resumed_by', 'wf05a_24h_timeout'\n        )\n    WHERE automation_paused = TRUE\n      AND COALESCE(last_message_at, created_at) < NOW() - INTERVAL '24 hours'\n    RETURNING id\n)\nSELECT\n    COUNT(*)::int AS resumed_count,\n    COALESCE(jsonb_agg(id), '[]'::jsonb) AS resumed_conversation_ids\nFROM resumed;",
+        "options": {}
+      },
+      "id": "53eaa7a3-9f66-4a61-93ca-db908238c756",
+      "name": "Auto-Resume Stale Paused Chats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        448
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Release Expired Holds",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Auto-Resume Stale Paused Chats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release Expired Holds": {
+      "main": [
+        [
+          {
+            "node": "Cancel Expired Orders & Log Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+  }
+}
