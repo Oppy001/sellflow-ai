@@ -1,0 +1,688 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "fb85f1ae-d2b4-4562-83cd-8564d1a62af9",
+      "name": "Telegram Ops Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -1456,
+        320
+      ],
+      "webhookId": "sellflow-owner-telegram-ops",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// === CONFIG ===\n// Paste your numeric Telegram Chat ID below (or store \"owner_telegram_chat_id\" in Supabase businesses.settings)\nconst FALLBACK_OWNER_CHAT_ID = 'PASTE_YOUR_TELEGRAM_CHAT_ID';\nconst DEFAULT_BUSINESS_SLUG = 'lagos-fashion-store';\n\nconst msg = $json.message || $json.edited_message || {};\nconst chat_id = String(msg.chat?.id ?? '').trim();\nconst sender_name = String(msg.from?.first_name || 'Owner').trim();\nconst raw_text = String(msg.text || '').trim();\n\nif (!chat_id || !raw_text) {\n  return [];\n}\n\nconst parts = raw_text.split(/\\s+/);\nconst rawCmd = (parts[0] || '').toLowerCase();\nconst command = rawCmd.startsWith('/') ? rawCmd.split('@')[0] : rawCmd;\nconst arg = parts.slice(1).join(' ').trim();\nconst arg_digits = arg.replace(/[^0-9]/g, '');\nconst needs_setup = FALLBACK_OWNER_CHAT_ID === 'PASTE_YOUR_TELEGRAM_CHAT_ID';\n\nreturn [{\n  json: {\n    chat_id,\n    sender_name,\n    raw_text,\n    command,\n    arg,\n    arg_digits,\n    fallback_owner_chat_id: FALLBACK_OWNER_CHAT_ID,\n    default_business_slug: DEFAULT_BUSINESS_SLUG,\n    needs_setup\n  }\n}];"
+      },
+      "id": "07783ac4-5869-454c-8772-acb7414fa7c4",
+      "name": "Parse Command",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1216,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH biz AS (\n    SELECT id, name, slug, currency\n    FROM businesses\n    WHERE COALESCE(settings->>'owner_telegram_chat_id', '') = $1::text\n       OR (\n            NULLIF($2::text, '') IS NOT NULL\n        AND $2::text <> 'PASTE_YOUR_TELEGRAM_CHAT_ID'\n        AND $1::text = $2::text\n        AND LOWER(slug) = LOWER($3::text)\n       )\n    ORDER BY\n        CASE WHEN COALESCE(settings->>'owner_telegram_chat_id', '') = $1::text THEN 0 ELSE 1 END\n    LIMIT 1\n)\nSELECT\n    (b.id IS NOT NULL) AS authorized,\n    b.id AS business_id,\n    b.name AS business_name,\n    b.slug AS business_slug,\n    COALESCE(b.currency, 'NGN') AS currency\nFROM (SELECT 1) dummy\nLEFT JOIN biz b ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [ $json.chat_id, $json.fallback_owner_chat_id, $json.default_business_slug ] }}"
+        }
+      },
+      "id": "21f0f526-4014-4ab5-96ef-26290aa7bb27",
+      "name": "Authorize & Resolve Store",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -976,
+        320
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-owner-auth",
+              "leftValue": "={{ Boolean($json.authorized) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9d5f9e9d-5f12-413d-8c78-79a30a98897d",
+      "name": "Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -736,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const parsed = $('Parse Command').first().json;\nconst reply_text = parsed.needs_setup\n  ? `⚠️ SellFlow Ops setup needed!\\n\\nYour Chat ID is: ${parsed.chat_id}\\n\\nPaste it into FALLBACK_OWNER_CHAT_ID inside the \"Parse Command\" node (or save \"owner_telegram_chat_id\" in Supabase businesses.settings), then Save + Publish.`\n  : '⛔ Unauthorized. This SellFlow Ops bot is restricted to the store owner.';\n\nreturn [{ json: { reply_text } }];"
+      },
+      "id": "e59e4738-4c55-4e3d-b9bc-f73236d2abde",
+      "name": "Format Unauthorized",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -448,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-orders",
+                    "leftValue": "={{ $('Parse Command').first().json.command }}",
+                    "rightValue": "/orders",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "orders"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-sales",
+                    "leftValue": "={{ $('Parse Command').first().json.command }}",
+                    "rightValue": "/sales",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "sales"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-dispatch",
+                    "leftValue": "={{ $('Parse Command').first().json.command }}",
+                    "rightValue": "/dispatch",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "dispatch"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-complete",
+                    "leftValue": "={{ $('Parse Command').first().json.command }}",
+                    "rightValue": "/complete",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "complete"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-resume",
+                    "leftValue": "={{ $('Parse Command').first().json.command }}",
+                    "rightValue": "/resume",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "resume"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "737e7b30-c6c7-4b67-ad62-419fecddc50f",
+      "name": "Route Command",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -448,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH active_orders AS (\n    SELECT\n        o.order_number,\n        o.status,\n        o.total_amount,\n        COALESCE(o.currency, $2::text) AS currency,\n        COALESCE(NULLIF(o.delivery_address, ''), 'Not specified') AS delivery_address,\n        o.created_at,\n        COALESCE(NULLIF(to_jsonb(c)->>'name', ''), 'Customer') AS customer_name,\n        COALESCE(NULLIF(to_jsonb(c)->>'phone', ''), '') AS customer_phone,\n        COALESCE((\n            SELECT string_agg(\n                COALESCE(NULLIF(to_jsonb(oi)->>'quantity', ''), NULLIF(to_jsonb(oi)->>'qty', ''), '1')\n                || 'x '\n                || COALESCE(NULLIF(to_jsonb(oi)->>'product_name', ''), NULLIF(pv.variant_name, ''), pv.sku, 'Item'),\n                ', '\n            )\n            FROM order_items oi\n            LEFT JOIN product_variants pv\n              ON pv.id = oi.variant_id\n             AND pv.business_id = oi.business_id\n            WHERE oi.order_id = o.id\n              AND oi.business_id = o.business_id\n        ), 'See Supabase') AS items_text\n    FROM orders o\n    LEFT JOIN customers c\n      ON c.id = o.customer_id\n     AND c.business_id = o.business_id\n    WHERE o.business_id = $1::uuid\n      AND o.status IN ('paid', 'processing', 'dispatched')\n    ORDER BY\n        CASE o.status WHEN 'paid' THEN 1 WHEN 'processing' THEN 2 ELSE 3 END,\n        o.created_at DESC\n    LIMIT 10\n),\nformatted AS (\n    SELECT\n        COUNT(*) AS total_count,\n        string_agg(\n            CASE status\n                WHEN 'paid' THEN '🟡 PAID (Pack now)'\n                WHEN 'processing' THEN '🔵 PROCESSING'\n                WHEN 'dispatched' THEN '🚚 DISPATCHED'\n                ELSE UPPER(status)\n            END\n            || E'\\n' || order_number || ' — ' || currency || ' ' || TO_CHAR(total_amount, 'FM999,999,990')\n            || E'\\nItems: ' || items_text\n            || E'\\nDelivery: ' || delivery_address\n            || E'\\nCustomer: ' || customer_name || CASE WHEN customer_phone <> '' THEN ' (' || customer_phone || ')' ELSE '' END\n            || E'\\nAction: ' || CASE WHEN status IN ('paid', 'processing') THEN '/dispatch ' || order_number ELSE '/complete ' || order_number END,\n            E'\\n\\n'\n            ORDER BY CASE status WHEN 'paid' THEN 1 WHEN 'processing' THEN 2 ELSE 3 END, created_at DESC\n        ) AS body\n    FROM active_orders\n)\nSELECT\n    CASE\n        WHEN total_count = 0 THEN\n            '📦 ACTIVE ORDERS — ' || $3::text || E'\\n\\nAll clear! No paid or dispatched orders waiting right now.'\n        ELSE\n            '📦 ACTIVE ORDERS — ' || $3::text || ' (' || total_count || ')' || E'\\n\\n' || body\n    END AS reply_text\nFROM formatted;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $json.currency, $json.business_name ] }}"
+        }
+      },
+      "id": "0fbb69a2-3808-49bc-b1a5-2e0dd055ae4a",
+      "name": "SQL: List Orders",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -112,
+        -32
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH bounds AS (\n    SELECT (date_trunc('day', NOW() AT TIME ZONE 'Africa/Lagos') AT TIME ZONE 'Africa/Lagos') AS today_start\n),\ntoday_paid AS (\n    SELECT\n        COUNT(DISTINCT order_id) AS paid_count,\n        COALESCE(SUM(paid_amount), 0) AS paid_revenue\n    FROM payments, bounds\n    WHERE business_id = $1::uuid\n      AND status = 'verified'\n      AND verified_at >= bounds.today_start\n),\nopen_queue AS (\n    SELECT\n        COUNT(*) FILTER (WHERE status IN ('paid', 'processing')) AS to_pack,\n        COUNT(*) FILTER (WHERE status = 'dispatched') AS in_transit,\n        COUNT(*) FILTER (WHERE status IN ('pending', 'reserved', 'awaiting_payment')) AS unpaid_holds\n    FROM orders\n    WHERE business_id = $1::uuid\n),\npaused_chats AS (\n    SELECT COUNT(*) AS paused_count\n    FROM conversations\n    WHERE business_id = $1::uuid\n      AND automation_paused = TRUE\n),\nall_time AS (\n    SELECT\n        COUNT(*) AS all_paid_count,\n        COALESCE(SUM(total_amount), 0) AS all_paid_revenue\n    FROM orders\n    WHERE business_id = $1::uuid\n      AND status IN ('paid', 'processing', 'dispatched', 'completed')\n)\nSELECT\n    '📊 SALES & OPS — ' || $3::text\n    || E'\\nDate: ' || TO_CHAR(NOW() AT TIME ZONE 'Africa/Lagos', 'DD Mon YYYY') || ' (WAT)'\n    || E'\\n\\nToday:'\n    || E'\\n• Paid Orders: ' || tp.paid_count\n    || E'\\n• Revenue: ' || $2::text || ' ' || TO_CHAR(tp.paid_revenue, 'FM999,999,990')\n    || E'\\n\\nStore Queue:'\n    || E'\\n• Waiting to Dispatch: ' || oq.to_pack\n    || E'\\n• Dispatched (In Transit): ' || oq.in_transit\n    || E'\\n• Active Unpaid Holds: ' || oq.unpaid_holds\n    || E'\\n• Paused AI Chats: ' || pc.paused_count\n    || E'\\n\\nAll-Time Paid:'\n    || E'\\n• ' || at.all_paid_count || ' orders (' || $2::text || ' ' || TO_CHAR(at.all_paid_revenue, 'FM999,999,990') || ')'\n    || CASE WHEN pc.paused_count > 0 THEN E'\\n\\nTip: Send /resume to see paused chats.' ELSE '' END\n    AS reply_text\nFROM today_paid tp, open_queue oq, paused_chats pc, all_time at;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $json.currency, $json.business_name ] }}"
+        }
+      },
+      "id": "619db7d7-8eee-43f9-9742-02272a0d6303",
+      "name": "SQL: Sales Summary",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -112,
+        160
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH target AS (\n    SELECT\n        o.id,\n        o.order_number,\n        o.status,\n        o.customer_id,\n        COALESCE(NULLIF(o.delivery_address, ''), 'your address') AS delivery_address,\n        COALESCE(NULLIF(to_jsonb(c)->>'name', ''), 'Customer') AS customer_name,\n        COALESCE(NULLIF(to_jsonb(c)->>'phone', ''), '') AS customer_phone\n    FROM orders o\n    LEFT JOIN customers c\n      ON c.id = o.customer_id\n     AND c.business_id = o.business_id\n    WHERE o.business_id = $1::uuid\n      AND NULLIF($2::text, '') IS NOT NULL\n      AND UPPER(o.order_number) = UPPER($2::text)\n    LIMIT 1\n),\nconv AS (\n    SELECT cv.id AS conversation_id\n    FROM conversations cv\n    JOIN target t\n      ON cv.business_id = $1::uuid\n     AND cv.customer_id = t.customer_id\n    ORDER BY cv.last_message_at DESC NULLS LAST, cv.id DESC\n    LIMIT 1\n),\nupdated_order AS (\n    UPDATE orders\n    SET status = 'dispatched',\n        updated_at = NOW()\n    WHERE id = (SELECT id FROM target WHERE status IN ('paid', 'processing'))\n      AND business_id = $1::uuid\n    RETURNING id, order_number, status\n),\nupdated_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW(),\n        state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n            'last_intent', 'ORDER_DISPATCHED',\n            'active_order', COALESCE(state->'active_order', '{}'::jsonb) || jsonb_build_object(\n                'order_id', (SELECT id FROM updated_order),\n                'order_number', (SELECT order_number FROM updated_order),\n                'status', 'dispatched',\n                'dispatched_at', NOW()\n            ),\n            'updated_at', NOW()\n        )\n    WHERE id = (SELECT conversation_id FROM conv)\n      AND business_id = $1::uuid\n      AND EXISTS (SELECT 1 FROM updated_order)\n    RETURNING id\n),\nlogged_msg AS (\n    INSERT INTO messages (business_id, conversation_id, customer_id, direction, content, metadata)\n    SELECT\n        $1::uuid,\n        (SELECT conversation_id FROM conv),\n        t.customer_id,\n        'outbound',\n        'Good news! Your order ' || t.order_number || ' has been dispatched and is on its way to ' || t.delivery_address || '.',\n        jsonb_build_object('workflow', 'WF-06', 'event', 'order_dispatched', 'order_id', t.id, 'order_number', t.order_number)\n    FROM target t\n    WHERE EXISTS (SELECT 1 FROM updated_order)\n      AND (SELECT conversation_id FROM conv) IS NOT NULL\n    RETURNING id\n)\nSELECT\n    CASE\n        WHEN NULLIF($2::text, '') IS NULL THEN\n            'Usage: /dispatch ORD-261201-29BCA9' || E'\\nRun /orders to see orders ready to dispatch.'\n        WHEN (SELECT id FROM target) IS NULL THEN\n            '❌ Order \"' || $2::text || '\" not found.'\n        WHEN EXISTS (SELECT 1 FROM updated_order) THEN\n            '🚚 DISPATCHED — ' || (SELECT order_number FROM target)\n            || E'\\nCustomer: ' || (SELECT customer_name FROM target)\n            || CASE WHEN (SELECT customer_phone FROM target) <> '' THEN ' (' || (SELECT customer_phone FROM target) || ')' ELSE '' END\n            || E'\\nDelivery: ' || (SELECT delivery_address FROM target)\n            || CASE WHEN (SELECT customer_phone FROM target) <> '' THEN E'\\nWhatsApp: https://wa.me/' || regexp_replace((SELECT customer_phone FROM target), '[^0-9]', '', 'g') ELSE '' END\n            || E'\\n\\nWhen delivered:\\n/complete ' || (SELECT order_number FROM target)\n        WHEN (SELECT status FROM target) = 'dispatched' THEN\n            'ℹ️ Order ' || (SELECT order_number FROM target) || ' is already DISPATCHED.'\n            || E'\\nRun /complete ' || (SELECT order_number FROM target) || ' once delivered.'\n        WHEN (SELECT status FROM target) = 'completed' THEN\n            'ℹ️ Order ' || (SELECT order_number FROM target) || ' is already COMPLETED.'\n        ELSE\n            '⚠️ Cannot dispatch ' || (SELECT order_number FROM target) || ' (current status: ' || (SELECT status FROM target) || '). Order must be paid first.'\n    END AS reply_text,\n    EXISTS (SELECT 1 FROM updated_order) AS notify_customer,\n    COALESCE((SELECT customer_phone FROM target), '') AS customer_phone,\n    CASE\n        WHEN EXISTS (SELECT 1 FROM updated_order) THEN\n            'Order Dispatched! 🚚' || E'\\n\\nHi ' || (SELECT customer_name FROM target)\n            || ', good news! Your order ' || (SELECT order_number FROM target)\n            || ' has been dispatched and is on its way to ' || (SELECT delivery_address FROM target) || '.'\n        ELSE ''\n    END AS customer_whatsapp_text;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $('Parse Command').first().json.arg ] }}"
+        }
+      },
+      "id": "1af93c5b-b4b4-4fe1-885e-fcd2ea7eef4b",
+      "name": "SQL: Dispatch Order",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -112,
+        352
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH target AS (\n    SELECT\n        o.id,\n        o.order_number,\n        o.status,\n        o.customer_id,\n        COALESCE(NULLIF(to_jsonb(c)->>'name', ''), 'Customer') AS customer_name,\n        COALESCE(NULLIF(to_jsonb(c)->>'phone', ''), '') AS customer_phone\n    FROM orders o\n    LEFT JOIN customers c\n      ON c.id = o.customer_id\n     AND c.business_id = o.business_id\n    WHERE o.business_id = $1::uuid\n      AND NULLIF($2::text, '') IS NOT NULL\n      AND UPPER(o.order_number) = UPPER($2::text)\n    LIMIT 1\n),\nconv AS (\n    SELECT cv.id AS conversation_id\n    FROM conversations cv\n    JOIN target t\n      ON cv.business_id = $1::uuid\n     AND cv.customer_id = t.customer_id\n    ORDER BY cv.last_message_at DESC NULLS LAST, cv.id DESC\n    LIMIT 1\n),\nupdated_order AS (\n    UPDATE orders\n    SET status = 'completed',\n        updated_at = NOW()\n    WHERE id = (SELECT id FROM target WHERE status IN ('paid', 'processing', 'dispatched'))\n      AND business_id = $1::uuid\n    RETURNING id, order_number, status\n),\nupdated_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW(),\n        state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n            'last_intent', 'ORDER_COMPLETED',\n            'active_order', COALESCE(state->'active_order', '{}'::jsonb) || jsonb_build_object(\n                'order_id', (SELECT id FROM updated_order),\n                'order_number', (SELECT order_number FROM updated_order),\n                'status', 'completed',\n                'completed_at', NOW()\n            ),\n            'updated_at', NOW()\n        )\n    WHERE id = (SELECT conversation_id FROM conv)\n      AND business_id = $1::uuid\n      AND EXISTS (SELECT 1 FROM updated_order)\n    RETURNING id\n),\nlogged_msg AS (\n    INSERT INTO messages (business_id, conversation_id, customer_id, direction, content, metadata)\n    SELECT\n        $1::uuid,\n        (SELECT conversation_id FROM conv),\n        t.customer_id,\n        'outbound',\n        'Your order ' || t.order_number || ' has been marked delivered. Thank you for shopping with us!',\n        jsonb_build_object('workflow', 'WF-06', 'event', 'order_completed', 'order_id', t.id, 'order_number', t.order_number)\n    FROM target t\n    WHERE EXISTS (SELECT 1 FROM updated_order)\n      AND (SELECT conversation_id FROM conv) IS NOT NULL\n    RETURNING id\n)\nSELECT\n    CASE\n        WHEN NULLIF($2::text, '') IS NULL THEN\n            'Usage: /complete ORD-261201-29BCA9' || E'\\nRun /orders to see active orders.'\n        WHEN (SELECT id FROM target) IS NULL THEN\n            '❌ Order \"' || $2::text || '\" not found.'\n        WHEN EXISTS (SELECT 1 FROM updated_order) THEN\n            '✅ COMPLETED — ' || (SELECT order_number FROM target)\n            || E'\\nCustomer: ' || (SELECT customer_name FROM target)\n            || CASE WHEN (SELECT customer_phone FROM target) <> '' THEN ' (' || (SELECT customer_phone FROM target) || ')' ELSE '' END\n            || E'\\nOrder marked delivered & logged in Supabase.'\n        WHEN (SELECT status FROM target) = 'completed' THEN\n            'ℹ️ Order ' || (SELECT order_number FROM target) || ' is already COMPLETED.'\n        ELSE\n            '⚠️ Cannot complete ' || (SELECT order_number FROM target) || ' (current status: ' || (SELECT status FROM target) || '). Order must be paid first.'\n    END AS reply_text,\n    EXISTS (SELECT 1 FROM updated_order) AS notify_customer,\n    COALESCE((SELECT customer_phone FROM target), '') AS customer_phone,\n    CASE\n        WHEN EXISTS (SELECT 1 FROM updated_order) THEN\n            'Order Completed! 🎉' || E'\\n\\nHi ' || (SELECT customer_name FROM target)\n            || ', your order ' || (SELECT order_number FROM target)\n            || ' has been marked as delivered. Thank you for shopping with us!'\n        ELSE ''\n    END AS customer_whatsapp_text;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $('Parse Command').first().json.arg ] }}"
+        }
+      },
+      "id": "43c97290-81d6-4c7e-9ac4-0a3a5700f5ae",
+      "name": "SQL: Complete Order",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -112,
+        592
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH paused_list AS (\n    SELECT\n        cv.id AS conversation_id,\n        COALESCE(NULLIF(to_jsonb(c)->>'name', ''), 'Customer') AS customer_name,\n        COALESCE(NULLIF(to_jsonb(c)->>'phone', ''), '') AS customer_phone,\n        cv.last_message_at\n    FROM conversations cv\n    JOIN customers c\n      ON c.id = cv.customer_id\n     AND c.business_id = cv.business_id\n    WHERE cv.business_id = $1::uuid\n      AND cv.automation_paused = TRUE\n    ORDER BY cv.last_message_at DESC NULLS LAST\n    LIMIT 10\n),\nmatched_conv AS (\n    SELECT\n        cv.id AS conversation_id,\n        cv.automation_paused,\n        COALESCE(NULLIF(to_jsonb(c)->>'name', ''), 'Customer') AS customer_name,\n        COALESCE(NULLIF(to_jsonb(c)->>'phone', ''), '') AS customer_phone\n    FROM conversations cv\n    JOIN customers c\n      ON c.id = cv.customer_id\n     AND c.business_id = cv.business_id\n    WHERE cv.business_id = $1::uuid\n      AND NULLIF($4::text, '') IS NOT NULL\n      AND (\n          LOWER(COALESCE(to_jsonb(c)->>'phone', '')) = LOWER($4::text)\n          OR (NULLIF($2::text, '') IS NOT NULL AND regexp_replace(COALESCE(to_jsonb(c)->>'phone', ''), '[^0-9]', '', 'g') = $2::text)\n          OR (LENGTH($2::text) >= 10 AND RIGHT(regexp_replace(COALESCE(to_jsonb(c)->>'phone', ''), '[^0-9]', '', 'g'), 10) = RIGHT($2::text, 10))\n      )\n    ORDER BY cv.automation_paused DESC, cv.last_message_at DESC NULLS LAST\n    LIMIT 1\n),\nresumed AS (\n    UPDATE conversations\n    SET automation_paused = FALSE,\n        state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n            'resumed_by', 'owner_telegram',\n            'resumed_at', NOW(),\n            'updated_at', NOW()\n        )\n    WHERE id = (SELECT conversation_id FROM matched_conv WHERE automation_paused = TRUE)\n      AND business_id = $1::uuid\n    RETURNING id\n)\nSELECT\n    CASE\n        WHEN NULLIF($4::text, '') IS NULL THEN\n            CASE\n                WHEN (SELECT COUNT(*) FROM paused_list) = 0 THEN\n                    '🤖 PAUSED CHATS — ' || $3::text || E'\\n\\nNo chats are currently paused. AI is handling all customers.'\n                ELSE\n                    '⏸️ PAUSED CHATS — ' || $3::text || E'\\n\\n'\n                    || (\n                        SELECT string_agg(\n                            '• ' || customer_name || ' (' || COALESCE(NULLIF(customer_phone, ''), 'No phone') || ')'\n                            || CASE WHEN customer_phone <> '' THEN E'\\n  /resume ' || customer_phone ELSE '' END,\n                            E'\\n\\n'\n                            ORDER BY last_message_at DESC NULLS LAST\n                        )\n                        FROM paused_list\n                    )\n            END\n        WHEN (SELECT conversation_id FROM matched_conv) IS NULL THEN\n            '❌ No customer chat found matching \"' || $4::text || '\".'\n            || E'\\nTip: Send /resume (with no number) to list paused chats.'\n        WHEN EXISTS (SELECT 1 FROM resumed) THEN\n            '🤖 AI RESUMED — ' || (SELECT customer_name FROM matched_conv)\n            || ' (' || (SELECT customer_phone FROM matched_conv) || ')'\n            || E'\\nSellFlow will now reply automatically to this customer again.'\n        ELSE\n            'ℹ️ Chat for ' || (SELECT customer_name FROM matched_conv)\n            || ' (' || (SELECT customer_phone FROM matched_conv) || ') is already active (AI is not paused).'\n    END AS reply_text;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $('Parse Command').first().json.arg_digits, $json.business_name, $('Parse Command').first().json.arg ] }}"
+        }
+      },
+      "id": "67660d1a-6aad-475c-9b8a-8e4a5e09cf04",
+      "name": "SQL: Resume AI Chat",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -112,
+        784
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const bizName = $json.business_name || 'SellFlow Store';\nconst reply_text = [\n  `🛠️ SELLFLOW OPS — ${bizName}`,\n  '',\n  'Available commands:',\n  '• /orders — Active paid & dispatched orders',\n  '• /sales — Today\\'s revenue & store queue',\n  '• /dispatch <ORD-...> — Mark order dispatched',\n  '• /complete <ORD-...> — Mark order delivered',\n  '• /resume — List paused human-handoff chats',\n  '• /resume <phone> — Resume AI for a customer',\n  '• /help — Show this menu'\n].join('\\n');\n\nreturn [{ json: { reply_text } }];"
+      },
+      "id": "cc188c26-dade-45de-af5f-c80a0e4a7c80",
+      "name": "Format Help Menu",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -112,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Parse Command').first().json.chat_id }}",
+        "text": "={{ $json.reply_text }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a6ed55b8-03f9-40a9-93eb-a68800c39ff9",
+      "name": "Send Telegram Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        112,
+        400
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "webhookId": "c323c25d-3fc5-4323-b5a4-2b3d97b21b0b",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "2bc16937-648b-4165-af80-a47b6b266f64",
+              "leftValue": "={{ Boolean($json.notify_customer) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "d8f10cf2-f272-4c80-b28e-19d952f48df9",
+              "leftValue": "={{ String($json.customer_phone || '').replace(/\\D/g, '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        112,
+        688
+      ],
+      "id": "fce16a89-41e1-463b-a1ed-33cbfb45b3eb",
+      "name": "Notify Customer on WhatsApp?"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/REPLACE_WITH_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  messaging_product: \"whatsapp\",\n  to: String($json.customer_phone).replace(/\\D/g, ''),\n  type: \"text\",\n  text: {\n    body: $json.customer_whatsapp_text\n  }\n}) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        336,
+        688
+      ],
+      "id": "5d67d90f-ebed-4e86-8c08-73f63ebb4797",
+      "name": "Send Customer WhatsApp Alert",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Meta WhatsApp Token"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Ops Trigger": {
+      "main": [
+        [
+          {
+            "node": "Parse Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Command": {
+      "main": [
+        [
+          {
+            "node": "Authorize & Resolve Store",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorize & Resolve Store": {
+      "main": [
+        [
+          {
+            "node": "Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Route Command",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Unauthorized": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Command": {
+      "main": [
+        [
+          {
+            "node": "SQL: List Orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "SQL: Sales Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "SQL: Dispatch Order",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "SQL: Complete Order",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "SQL: Resume AI Chat",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Help Menu",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQL: List Orders": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQL: Sales Summary": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQL: Dispatch Order": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Customer on WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQL: Complete Order": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Customer on WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQL: Resume AI Chat": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Help Menu": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Customer on WhatsApp?": {
+      "main": [
+        [
+          {
+            "node": "Send Customer WhatsApp Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+  }
+}
