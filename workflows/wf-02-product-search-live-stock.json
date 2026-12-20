@@ -1,0 +1,341 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "f7c38261-8581-4d0a-baa9-65d6fc781bad",
+      "name": "When Executed by Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        80,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH raw_input AS (\n    SELECT\n        $1::uuid AS business_id,\n        COALESCE($2::jsonb, '{}'::jsonb) AS entities,\n        COALESCE($3::jsonb, '{}'::jsonb) AS conv_state\n),\nbrowse_ctx AS (\n    SELECT\n        NULLIF(TRIM(r.entities->>'browse_mode'), '') AS req_mode,\n        COALESCE(r.conv_state->'browse_state', '{}'::jsonb) AS prev_browse,\n        CASE\n            WHEN NULLIF(TRIM(r.entities->>'browse_mode'), '') = 'next_page'\n                THEN COALESCE((r.conv_state->'browse_state'->>'offset')::int, 0) + COALESCE((r.conv_state->'browse_state'->>'page_size')::int, 5)\n            ELSE 0\n        END AS page_offset,\n        5::int AS page_size\n    FROM raw_input r\n),\neffective_browse AS (\n    SELECT\n        CASE\n            WHEN bc.req_mode = 'next_page' AND COALESCE(bc.prev_browse->>'mode', '') IN ('all_paginated', 'category_paginated')\n                THEN bc.prev_browse->>'mode'\n            WHEN bc.req_mode = 'next_page'\n                THEN 'all_paginated'\n            ELSE bc.req_mode\n        END AS mode,\n        CASE\n            WHEN bc.req_mode = 'next_page'\n                THEN NULLIF(TRIM(COALESCE(r.entities->>'category', bc.prev_browse->>'category', '')), '')\n            ELSE NULLIF(TRIM(COALESCE(r.entities->>'category', '')), '')\n        END AS browse_category,\n        bc.page_offset,\n        bc.page_size\n    FROM browse_ctx bc\n    CROSS JOIN raw_input r\n),\nbase_stock AS (\n    SELECT\n        p.id AS product_id,\n        p.name AS product_name,\n        p.description AS product_description,\n        COALESCE(NULLIF(TRIM(p.category), ''), 'General') AS product_category,\n        p.currency AS currency,\n        p.metadata AS product_metadata,\n        pv.id AS variant_id,\n        pv.sku,\n        pv.variant_name,\n        pv.attributes AS variant_attributes,\n        COALESCE(pv.price, p.base_price) AS effective_price,\n        pv.available_quantity,\n        pv.low_stock_threshold\n    FROM products p\n    JOIN product_variants pv\n      ON pv.product_id = p.id\n     AND pv.business_id = p.business_id\n    CROSS JOIN raw_input r\n    WHERE p.business_id = r.business_id\n      AND p.is_active = TRUE\n      AND pv.is_active = TRUE\n      AND pv.available_quantity > 0\n),\nstore_totals AS (\n    SELECT\n        COUNT(DISTINCT product_id)::int AS total_products,\n        COALESCE(SUM(available_quantity), 0)::int AS total_units\n    FROM base_stock\n),\ncategory_overview_rows AS (\n    SELECT\n        ROW_NUMBER() OVER (ORDER BY COUNT(DISTINCT bs.product_id) DESC, bs.product_category ASC) AS option_number,\n        bs.product_category AS category_name,\n        COUNT(DISTINCT bs.product_id)::int AS product_count,\n        SUM(bs.available_quantity)::int AS total_units,\n        MIN(bs.effective_price) AS min_price\n    FROM base_stock bs\n    CROSS JOIN effective_browse eb\n    WHERE eb.mode = 'overview'\n    GROUP BY bs.product_category\n),\ngrouped_products AS (\n    SELECT\n        bs.product_id,\n        MIN(bs.product_name) AS product_name,\n        MIN(bs.product_description) AS product_description,\n        MIN(bs.product_category) AS product_category,\n        MIN(bs.currency) AS currency,\n        MIN(bs.effective_price) AS min_price,\n        MAX(bs.effective_price) AS max_price,\n        SUM(bs.available_quantity)::int AS total_available,\n        string_agg(DISTINCT bs.variant_name, ', ' ORDER BY bs.variant_name) AS available_variants,\n        (ARRAY_AGG(bs.variant_id ORDER BY bs.effective_price ASC, bs.variant_name ASC))[1] AS sample_variant_id,\n        (ARRAY_AGG(bs.sku ORDER BY bs.effective_price ASC, bs.variant_name ASC))[1] AS sample_sku\n    FROM base_stock bs\n    CROSS JOIN effective_browse eb\n    CROSS JOIN raw_input r\n    WHERE eb.mode IN ('all_paginated', 'category_paginated')\n      AND (\n          eb.mode = 'all_paginated'\n          OR eb.browse_category IS NULL\n          OR (\n              REGEXP_REPLACE(LOWER(eb.browse_category), '(es|s)$', '') IN ('dress', 'gown')\n              AND (LOWER(bs.product_category) ~ '(dress|gown)' OR LOWER(bs.product_name) ~ '(dress|gown)')\n          )\n          OR (\n              REGEXP_REPLACE(LOWER(eb.browse_category), '(es|s)$', '') IN ('shoe', 'heel', 'footwear')\n              AND (LOWER(bs.product_category) ~ '(shoe|heel|footwear|sneaker|sandal|slipper|boot)' OR LOWER(bs.product_name) ~ '(shoe|heel|footwear|sneaker|sandal|slipper|boot)')\n          )\n          OR (\n              REGEXP_REPLACE(LOWER(eb.browse_category), '(es|s)$', '') IN ('bag', 'handbag', 'purse', 'clutch')\n              AND (LOWER(bs.product_category) ~ '(bag|purse|clutch|tote)' OR LOWER(bs.product_name) ~ '(bag|purse|clutch|tote)')\n          )\n          OR (\n              REGEXP_REPLACE(LOWER(eb.browse_category), '(es|s)$', '') IN ('accessory', 'accessories', 'jewelry', 'jewellery', 'earring')\n              AND (LOWER(bs.product_category) ~ '(accessor|jewel|earring|necklace|bracelet)' OR LOWER(bs.product_name) ~ '(accessor|jewel|earring|necklace|bracelet)')\n          )\n          OR LOWER(bs.product_category) LIKE '%' || REGEXP_REPLACE(LOWER(eb.browse_category), '(es|s)$', '') || '%'\n          OR LOWER(bs.product_name) LIKE '%' || REGEXP_REPLACE(LOWER(eb.browse_category), '(es|s)$', '') || '%'\n      )\n      AND (\n          NULLIF(TRIM(r.entities->>'color'), '') IS NULL\n          OR LOWER(bs.variant_name || ' ' || bs.product_name) LIKE '%' || LOWER(TRIM(r.entities->>'color')) || '%'\n      )\n      AND (\n          NULLIF(TRIM(r.entities->>'size'), '') IS NULL\n          OR LOWER(bs.variant_name) ~ ('(^|[^a-z0-9])' || REGEXP_REPLACE(LOWER(TRIM(r.entities->>'size')), '^size\\s*', '') || '([^a-z0-9]|$)')\n      )\n      AND (\n          NULLIF(TRIM(r.entities->>'max_price'), '') IS NULL\n          OR bs.effective_price <= NULLIF(TRIM(r.entities->>'max_price'), '')::numeric\n      )\n      AND (\n          NULLIF(TRIM(r.entities->>'occasion'), '') IS NULL\n          OR LOWER(COALESCE(bs.product_description, '') || ' ' || COALESCE(bs.product_metadata::text, '') || ' ' || bs.product_name)\n             LIKE '%' || LOWER(TRIM(r.entities->>'occasion')) || '%'\n      )\n    GROUP BY bs.product_id\n),\npaginated_slice AS (\n    SELECT\n        ROW_NUMBER() OVER (ORDER BY gp.product_name ASC) AS option_number,\n        gp.*,\n        COUNT(*) OVER ()::int AS total_matching_products\n    FROM grouped_products gp\n    CROSS JOIN effective_browse eb\n    ORDER BY gp.product_name ASC\n    LIMIT (SELECT page_size FROM effective_browse)\n    OFFSET (SELECT page_offset FROM effective_browse)\n),\nsearch_specs AS (\n    SELECT\n        idx,\n        REGEXP_REPLACE(LOWER(NULLIF(NULLIF(TRIM(item->>'category'), ''), 'null')), '(es|s)$', '') AS category_kw,\n        LOWER(NULLIF(NULLIF(TRIM(item->>'color'), ''), 'null')) AS color_kw,\n        REGEXP_REPLACE(LOWER(NULLIF(NULLIF(TRIM(item->>'size'), ''), 'null')), '^size\\s*', '') AS size_kw,\n        NULLIF(NULLIF(TRIM(item->>'max_price'), ''), 'null')::numeric AS max_price,\n        NULLIF(NULLIF(TRIM(item->>'min_price'), ''), 'null')::numeric AS min_price,\n        NULLIF(NULLIF(TRIM(item->>'quantity'), ''), 'null')::int AS requested_qty,\n        TRIM(REGEXP_REPLACE(\n            LOWER(NULLIF(NULLIF(TRIM(item->>'product_name'), ''), 'null')),\n            '\\b(in\\s+)?size\\s*[a-z0-9]+\\b', '', 'gi'\n        )) AS name_kw,\n        LOWER(NULLIF(NULLIF(TRIM(item->>'occasion'), ''), 'null')) AS occasion_kw\n    FROM raw_input r\n    CROSS JOIN effective_browse eb\n    CROSS JOIN LATERAL jsonb_array_elements(r.entities->'items') WITH ORDINALITY AS arr(item, idx)\n    WHERE eb.mode IS NULL\n      AND jsonb_typeof(r.entities->'items') = 'array'\n      AND jsonb_array_length(r.entities->'items') > 0\n\n    UNION ALL\n\n    SELECT\n        1::bigint AS idx,\n        REGEXP_REPLACE(LOWER(NULLIF(NULLIF(TRIM(r.entities->>'category'), ''), 'null')), '(es|s)$', '') AS category_kw,\n        LOWER(NULLIF(NULLIF(TRIM(r.entities->>'color'), ''), 'null')) AS color_kw,\n        REGEXP_REPLACE(LOWER(NULLIF(NULLIF(TRIM(r.entities->>'size'), ''), 'null')), '^size\\s*', '') AS size_kw,\n        NULLIF(NULLIF(TRIM(r.entities->>'max_price'), ''), 'null')::numeric AS max_price,\n        NULLIF(NULLIF(TRIM(r.entities->>'min_price'), ''), 'null')::numeric AS min_price,\n        NULLIF(NULLIF(TRIM(r.entities->>'quantity'), ''), 'null')::int AS requested_qty,\n        TRIM(REGEXP_REPLACE(\n            LOWER(NULLIF(NULLIF(TRIM(r.entities->>'product_name'), ''), 'null')),\n            '\\b(in\\s+)?size\\s*[a-z0-9]+\\b', '', 'gi'\n        )) AS name_kw,\n        LOWER(NULLIF(NULLIF(TRIM(r.entities->>'occasion'), ''), 'null')) AS occasion_kw\n    FROM raw_input r\n    CROSS JOIN effective_browse eb\n    WHERE eb.mode IS NULL\n      AND (jsonb_typeof(r.entities->'items') IS DISTINCT FROM 'array' OR jsonb_array_length(r.entities->'items') = 0)\n),\nstrict_hits AS (\n    SELECT DISTINCT ON (bs.variant_id)\n        sp.idx,\n        sp.requested_qty,\n        bs.*\n    FROM base_stock bs\n    JOIN search_specs sp ON TRUE\n    WHERE (\n        (sp.name_kw IS NOT NULL AND sp.name_kw <> '')\n        OR sp.category_kw IS NULL OR sp.category_kw = ''\n        OR (sp.category_kw IN ('dress', 'gown') AND (LOWER(bs.product_category) ~ '(dress|gown)' OR LOWER(bs.product_name) ~ '(dress|gown)'))\n        OR (sp.category_kw IN ('shoe', 'heel', 'footwear') AND (LOWER(bs.product_category) ~ '(shoe|heel|footwear|sneaker|sandal|slipper|boot)' OR LOWER(bs.product_name) ~ '(shoe|heel|footwear|sneaker|sandal|slipper|boot)'))\n        OR (sp.category_kw IN ('bag', 'handbag', 'purse', 'clutch') AND (LOWER(bs.product_category) ~ '(bag|purse|clutch|tote)' OR LOWER(bs.product_name) ~ '(bag|purse|clutch|tote)'))\n        OR (sp.category_kw IN ('accessory', 'accessories', 'jewelry', 'jewellery', 'earring') AND (LOWER(bs.product_category) ~ '(accessor|jewel|earring|necklace|bracelet)' OR LOWER(bs.product_name) ~ '(accessor|jewel|earring|necklace|bracelet)'))\n        OR LOWER(bs.product_category) LIKE '%' || sp.category_kw || '%'\n        OR LOWER(bs.product_name) LIKE '%' || sp.category_kw || '%'\n    )\n    AND (\n        sp.color_kw IS NULL OR sp.color_kw = ''\n        OR LOWER(bs.variant_name || ' ' || bs.variant_attributes::text || ' ' || bs.product_name) LIKE '%' || sp.color_kw || '%'\n    )\n    AND (\n        sp.size_kw IS NULL OR sp.size_kw = ''\n        OR LOWER(bs.variant_name) ~ ('(^|[^a-z0-9])' || sp.size_kw || '([^a-z0-9]|$)')\n        OR LOWER(COALESCE(bs.variant_attributes->>'size', '')) = sp.size_kw\n    )\n    AND (sp.max_price IS NULL OR bs.effective_price <= sp.max_price)\n    AND (sp.min_price IS NULL OR bs.effective_price >= sp.min_price)\n    AND (\n        sp.name_kw IS NULL OR sp.name_kw = ''\n        OR NOT EXISTS (\n            SELECT 1\n            FROM unnest(regexp_split_to_array(sp.name_kw, '\\s+')) AS w\n            WHERE LENGTH(w) > 1\n              AND LOWER(bs.product_name || ' ' || COALESCE(bs.product_description, '')) NOT LIKE '%' || w || '%'\n        )\n    )\n    AND (\n        (sp.name_kw IS NOT NULL AND sp.name_kw <> '')\n        OR sp.occasion_kw IS NULL OR sp.occasion_kw = ''\n        OR LOWER(COALESCE(bs.product_description, '') || ' ' || COALESCE(bs.product_metadata::text, '') || ' ' || bs.product_name) LIKE '%' || sp.occasion_kw || '%'\n    )\n    ORDER BY bs.variant_id, sp.idx ASC\n    LIMIT 12\n),\nfallback_hits AS (\n    SELECT\n        sp.requested_qty,\n        bs.*\n    FROM base_stock bs\n    CROSS JOIN effective_browse eb\n    CROSS JOIN (SELECT * FROM search_specs LIMIT 1) sp\n    WHERE eb.mode IS NULL\n      AND NOT EXISTS (SELECT 1 FROM strict_hits)\n      AND (\n          (sp.category_kw IS NOT NULL AND sp.category_kw <> '' AND (\n              (sp.category_kw IN ('dress', 'gown') AND (LOWER(bs.product_category) ~ '(dress|gown)' OR LOWER(bs.product_name) ~ '(dress|gown)'))\n              OR (sp.category_kw IN ('shoe', 'heel', 'footwear') AND (LOWER(bs.product_category) ~ '(shoe|heel|footwear|sneaker|sandal|slipper|boot)' OR LOWER(bs.product_name) ~ '(shoe|heel|footwear|sneaker|sandal|slipper|boot)'))\n              OR (sp.category_kw IN ('bag', 'handbag', 'purse', 'clutch') AND (LOWER(bs.product_category) ~ '(bag|purse|clutch|tote)' OR LOWER(bs.product_name) ~ '(bag|purse|clutch|tote)'))\n              OR (sp.category_kw IN ('accessory', 'accessories', 'jewelry', 'jewellery', 'earring') AND (LOWER(bs.product_category) ~ '(accessor|jewel|earring|necklace|bracelet)' OR LOWER(bs.product_name) ~ '(accessor|jewel|earring|necklace|bracelet)'))\n              OR LOWER(bs.product_category || ' ' || bs.product_name) LIKE '%' || sp.category_kw || '%'\n          ))\n          OR (sp.max_price IS NOT NULL AND bs.effective_price <= sp.max_price)\n          OR ((sp.category_kw IS NULL OR sp.category_kw = '') AND sp.max_price IS NULL)\n      )\n    ORDER BY bs.effective_price ASC, bs.product_name ASC\n    LIMIT 5\n),\nchosen_specific AS (\n    SELECT 'exact'::text AS match_type, requested_qty, product_id, product_name, product_description, product_category, currency, variant_id, sku, variant_name, variant_attributes, effective_price, available_quantity, low_stock_threshold FROM strict_hits\n    UNION ALL\n    SELECT 'alternative'::text AS match_type, requested_qty, product_id, product_name, product_description, product_category, currency, variant_id, sku, variant_name, variant_attributes, effective_price, available_quantity, low_stock_threshold FROM fallback_hits\n),\nnumbered_specific AS (\n    SELECT\n        ROW_NUMBER() OVER (ORDER BY effective_price ASC, product_name ASC, variant_name ASC) AS option_number,\n        match_type,\n        requested_qty,\n        product_id,\n        product_name,\n        product_description,\n        product_category,\n        currency,\n        variant_id,\n        sku,\n        variant_name,\n        variant_attributes,\n        effective_price,\n        available_quantity,\n        (available_quantity <= COALESCE(low_stock_threshold, 2)) AS is_low_stock,\n        (requested_qty IS NULL OR available_quantity >= requested_qty) AS has_enough_stock\n    FROM chosen_specific\n)\nSELECT\n    CASE\n        WHEN (SELECT mode FROM effective_browse) = 'overview' AND EXISTS (SELECT 1 FROM category_overview_rows) THEN 'category_overview'\n        WHEN (SELECT mode FROM effective_browse) IN ('all_paginated', 'category_paginated') AND EXISTS (SELECT 1 FROM paginated_slice) THEN 'paginated_list'\n        ELSE COALESCE((SELECT match_type FROM numbered_specific LIMIT 1), 'none')\n    END AS match_type,\n    CASE\n        WHEN (SELECT mode FROM effective_browse) = 'overview' THEN COALESCE((SELECT COUNT(*)::int FROM category_overview_rows), 0)\n        WHEN (SELECT mode FROM effective_browse) IN ('all_paginated', 'category_paginated') THEN COALESCE((SELECT COUNT(*)::int FROM paginated_slice), 0)\n        ELSE COALESCE((SELECT COUNT(*)::int FROM numbered_specific), 0)\n    END AS total_options,\n    (SELECT total_products FROM store_totals) AS store_total_products,\n    (SELECT total_units FROM store_totals) AS store_total_units,\n    jsonb_build_object(\n        'active', (SELECT mode FROM effective_browse) IS NOT NULL,\n        'mode', (SELECT mode FROM effective_browse),\n        'last_view', CASE WHEN (SELECT mode FROM effective_browse) = 'overview' THEN 'overview' ELSE 'list' END,\n        'category', (SELECT browse_category FROM effective_browse),\n        'offset', (SELECT page_offset FROM effective_browse),\n        'page_size', (SELECT page_size FROM effective_browse),\n        'total_matching', COALESCE((SELECT MAX(total_matching_products) FROM paginated_slice), (SELECT total_products FROM store_totals), 0),\n        'has_more', (\n            (SELECT mode FROM effective_browse) IN ('all_paginated', 'category_paginated')\n            AND ((SELECT page_offset FROM effective_browse) + COALESCE((SELECT COUNT(*)::int FROM paginated_slice), 0))\n                < COALESCE((SELECT MAX(total_matching_products) FROM paginated_slice), 0)\n        )\n    ) AS browse_state,\n    CASE\n        WHEN (SELECT mode FROM effective_browse) = 'overview' THEN COALESCE(\n            (SELECT jsonb_agg(jsonb_build_object(\n                'option_number', option_number,\n                'category', category_name,\n                'product_count', product_count,\n                'total_units', total_units,\n                'starting_price', min_price\n            ) ORDER BY option_number ASC) FROM category_overview_rows),\n            '[]'::jsonb\n        )\n        WHEN (SELECT mode FROM effective_browse) IN ('all_paginated', 'category_paginated') THEN COALESCE(\n            (SELECT jsonb_agg(jsonb_build_object(\n                'option_number', option_number,\n                'product_id', product_id,\n                'product_name', product_name,\n                'category', product_category,\n                'currency', currency,\n                'variant_id', sample_variant_id,\n                'sku', sample_sku,\n                'variant_name', available_variants,\n                'price', min_price,\n                'max_price', max_price,\n                'available_quantity', total_available\n            ) ORDER BY option_number ASC) FROM paginated_slice),\n            '[]'::jsonb\n        )\n        ELSE COALESCE(\n            (SELECT jsonb_agg(jsonb_build_object(\n                'option_number', option_number,\n                'product_id', product_id,\n                'product_name', product_name,\n                'description', product_description,\n                'category', product_category,\n                'currency', currency,\n                'variant_id', variant_id,\n                'sku', sku,\n                'variant_name', variant_name,\n                'attributes', variant_attributes,\n                'price', effective_price,\n                'available_quantity', available_quantity,\n                'requested_quantity', requested_qty,\n                'has_enough_stock', has_enough_stock,\n                'is_low_stock', is_low_stock\n            ) ORDER BY option_number ASC) FROM numbered_specific),\n            '[]'::jsonb\n        )\n    END AS options;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, JSON.stringify($json.entities || {}), JSON.stringify($json.conversation_state || {}) ] }}"
+        }
+      },
+      "id": "8de1c413-6cf3-4cee-a02b-68d4f6f845e6",
+      "name": "Search Live Stock",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        304,
+        -320
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE conversations\nSET state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n    'last_intent', 'PRODUCT_SEARCH',\n    'last_search', $3::jsonb,\n    'last_shown_options', $4::jsonb,\n    'browse_state', $5::jsonb,\n    'updated_at', NOW()\n)\nWHERE id = $1::uuid\n  AND business_id = $2::uuid\nRETURNING id AS conversation_id, state;",
+        "options": {
+          "queryReplacement": "={{ [ $('When Executed by Another Workflow').first().json.conversation_id, $('When Executed by Another Workflow').first().json.business_id, JSON.stringify({ match_type: $json.match_type, entities: $('When Executed by Another Workflow').first().json.entities || {} }), JSON.stringify($json.options || []), JSON.stringify($json.browse_state || {}) ] }}"
+        }
+      },
+      "id": "da17166e-9e8e-4746-a3ee-8d4c6601fcbe",
+      "name": "Save Shown Options to State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        528,
+        -320
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "==Shop Name: {{ $('When Executed by Another Workflow').first().json.business_name }}\nCurrency: {{ $('When Executed by Another Workflow').first().json.currency || 'NGN' }}\nBrand Tone: {{ $('When Executed by Another Workflow').first().json.business_settings?.tone || 'warm, polite, helpful sales assistant' }}\nCustomer Name: {{ $('When Executed by Another Workflow').first().json.customer_name || 'Customer' }}\nCustomer Question: {{ $('When Executed by Another Workflow').first().json.incoming_message }}\nGreeting Rule: {{ $('When Executed by Another Workflow').first().json.should_greet ? 'ALLOWED - open with a brief, warm greeting.' : 'FORBIDDEN - do NOT say Hello, Hi, Hey, Welcome, or any greeting. Answer directly.' }}\nSearch Match Type: {{ $('Search Live Stock').first().json.match_type }}\nStore Totals: {{ $('Search Live Stock').first().json.store_total_products }} distinct styles, {{ $('Search Live Stock').first().json.store_total_units }} total units in stock\nPagination State: {{ JSON.stringify($('Search Live Stock').first().json.browse_state || {}) }}\nLive In-Stock Options Found ({{ $('Search Live Stock').first().json.total_options }}):\n{{ JSON.stringify($('Search Live Stock').first().json.options || [], null, 2) }}\n\nWrite the customer-facing chat reply now.",
+        "needsFallback": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are a sales assistant replying to a customer on chat. Follow the Brand Tone provided.\n\nSTRICT RULES (NEVER VIOLATE):\n1. Use ONLY the products, categories, variant names, prices, and stock quantities listed in 'Live In-Stock Options Found' and 'Store Totals'. Never invent items, sizes, colors, prices, or discounts.\n2. Format prices cleanly with commas (for NGN use ₦, e.g., ₦45,000).\n3. Handle each Search Match Type cleanly:\n  - 'category_overview': Present the store's real in-stock categories clearly using their exact option_number (e.g., 1. Dresses (8 styles), 2. Bags (2 styles)...). Invite the customer to pick a category by name/number, tell you what occasion/size/budget they want, or say \"Show me all products\". (If the customer specifically asked for total store stock quantity, include the exact figure from Store Totals.)\n  - 'paginated_list': Present the 5 products in this page using their exact option_number (1–5), showing product name, price, and available sizes/variants. At the bottom, show progress using Pagination State (e.g., \"Showing X–Y of Z products\" where X = offset + 1 and Y = offset + total_options). If `has_more` is true, invite them to reply \"Show me more\" for the next batch, filter by size/color/price, or pick a number to inspect/order.\n    - END OF CATEGORY RULE: If the returned items list is empty because the customer reached the end of a category (e.g., Dresses), state the exact category total from Pagination State (e.g., \"You've seen all 3 dresses we currently have in stock\")—NEVER confuse the category total with the total store style count in 'Store Totals'. When suggesting other categories to browse, ONLY mention categories that actually exist in the store (from 'Store Totals' / available categories).\n  - 'exact':\n    - STOCK QUANTITY CHECK: If `requested_quantity` is set and `has_enough_stock` is false, state clearly how many pieces are actually available (e.g., \"We currently have 10 in stock\") and ask if they would like to take the available quantity.\n    - CASE A (Only 1 matching option is returned because the customer specified the exact product and size/variant): Confirm directly that the item and size are in stock, state the price (and mention low stock gently if is_low_stock is true), and ask if they would like to place or reserve the order. Do NOT use numbered options or ask them for a size/option number.\n    - CASE B (Multiple options are returned because the customer asked for multiple items or did not specify a size): Present the matching items clearly using their exact option_number (e.g., 1., 2., 3.) and invite them to reply with the option number(s) (or \"both\" / \"all\") to order.\n  - 'alternative': Politely explain that their exact item/size isn't currently available, then present the closest in-stock alternatives using their option_number.\n  - 'none': Politely apologize that nothing matching is currently in stock and ask if they would like to check another style, color, or budget.\n4. GREETING CONTROL: Follow the `Greeting Rule` in the prompt strictly. If ALLOWED, open with a brief, warm greeting. If FORBIDDEN, NEVER start with \"Hello\", \"Hi\", \"Hey\", \"Good morning/afternoon/evening\", or \"Welcome\"—jump straight into answering.\n5. Keep the reply warm, scannable, and concise (under 160 words). Do not output JSON or markdown code blocks."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "893e1acd-7902-41d4-b602-8174e1ea5263",
+      "name": "Generate Sales Reply",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        240,
+        -80
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "a39d77f0-5417-4e4b-bbe7-9673f3d18798",
+      "name": "Gemini Primary Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        256,
+        128
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "301a334d-4c9e-4c9a-800d-5e7cbbc00cc5",
+      "name": "Gemini Fallback Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        384,
+        128
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH inserted_reply AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        content,\n        metadata\n    )\n    VALUES (\n        $1::uuid,\n        $2::uuid,\n        $3::uuid,\n        'outbound',\n        $4::text,\n        $5::jsonb\n    )\n    RETURNING id, created_at\n),\nupdated_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW()\n    WHERE id = $2::uuid\n      AND business_id = $1::uuid\n    RETURNING id\n)\nSELECT id AS outbound_message_id, created_at\nFROM inserted_reply;",
+        "options": {
+          "queryReplacement": "={{ [ $('When Executed by Another Workflow').first().json.business_id, $('When Executed by Another Workflow').first().json.conversation_id, $('When Executed by Another Workflow').first().json.customer_id, String($json.text || $json.output || '').trim(), JSON.stringify({ workflow: 'WF-02', intent: 'PRODUCT_SEARCH', match_type: $('Search Live Stock').first().json.match_type, total_options: $('Search Live Stock').first().json.total_options }) ] }}"
+        }
+      },
+      "id": "b631b8f9-471d-4d02-ab4a-d1b4d987d051",
+      "name": "Save Outbound Reply",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        640,
+        -80
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('When Executed by Another Workflow').first().json;\nconst stock = $('Search Live Stock').first().json;\nconst replyText = String($('Generate Sales Reply').first().json.text || $('Generate Sales Reply').first().json.output || '').trim();\nconst saved = $input.first().json;\n\nreturn [{\n  json: {\n    ok: true,\n    workflow: 'WF-02',\n    intent: 'PRODUCT_SEARCH',\n    business_id: ctx.business_id,\n    business_name: ctx.business_name,\n    customer_id: ctx.customer_id,\n    customer_name: ctx.customer_name,\n    conversation_id: ctx.conversation_id,\n    inbound_message_id: ctx.message_id,\n    outbound_message_id: saved.outbound_message_id,\n    match_type: stock.match_type,\n    total_options: stock.total_options,\n    shown_options: stock.options,\n    reply: replyText\n  }\n}];"
+      },
+      "id": "ae7323df-77f0-41cf-9cfa-2e1b6ce96736",
+      "name": "Format WF-02 Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "b12192ef-33cb-4561-a966-6b9e12dd56d6",
+              "leftValue": "={{ $json.state.last_search.entities.browse_mode }}",
+              "rightValue": "next_page",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            },
+            {
+              "id": "91a0aa56-4b18-4d59-a7ab-082c74fea259",
+              "leftValue": "={{ $json.state.last_search.match_type }}",
+              "rightValue": "none",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            },
+            {
+              "id": "c40b95ba-dd1b-4586-a0e7-dc81c63861a8",
+              "leftValue": "={{ $json.state.browse_state.offset }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        752,
+        -320
+      ],
+      "id": "a8390046-f3d7-4f15-91bf-7c205ed4a00c",
+      "name": "Is End of Category?"
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst state = data.state || {};\nconst browse = state.browse_state || {};\nconst cat = browse.category || 'items';\n\nconst storeCats = ['Gown', 'Dress', 'Handbag', 'Shoes', 'Accessories']\n  .filter(c => c.toLowerCase() !== cat.toLowerCase())\n  .join(', ');\n\nconst reply = `You've reached the end of our ${cat} collection! Would you like to explore another category (${storeCats}), or filter by size or budget?`;\n\nreturn [{\n  json: {\n    ...data,\n    reply,\n    skip_llm: true\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        976,
+        -320
+      ],
+      "id": "be807f37-1504-40bd-9401-7ab2db7aa1e3",
+      "name": "Format End of Category"
+    }
+  ],
+  "connections": {
+    "When Executed by Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Search Live Stock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Live Stock": {
+      "main": [
+        [
+          {
+            "node": "Save Shown Options to State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Shown Options to State": {
+      "main": [
+        [
+          {
+            "node": "Is End of Category?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Sales Reply": {
+      "main": [
+        [
+          {
+            "node": "Save Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Primary Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate Sales Reply",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Fallback Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate Sales Reply",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Save Outbound Reply": {
+      "main": [
+        [
+          {
+            "node": "Format WF-02 Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is End of Category?": {
+      "main": [
+        [
+          {
+            "node": "Format End of Category",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Generate Sales Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+  }
+}
