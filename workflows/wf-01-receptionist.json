@@ -1,0 +1,1023 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "sellflow-chat",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "88e25d11-ee45-4eaa-a961-ae9dbac82264",
+      "name": "Webhook (Incoming Chat)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -3456,
+        -880
+      ],
+      "webhookId": "sellflow-chat-wf01"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-business-slug",
+              "leftValue": "={{ String($json.body?.business_slug || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-customer-phone",
+              "leftValue": "={{ String($json.body?.customer_phone || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-message",
+              "leftValue": "={{ String($json.body?.message || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1336cc69-1930-48bf-8133-c37d60662f00",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -3232,
+        -880
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"Missing required fields: business_slug, customer_phone, and message are required.\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "ea667cea-60a4-4941-8f94-bf158060ca37",
+      "name": "Reply: Invalid Input",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -3008,
+        -784
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH shop AS (\n    SELECT id, slug, name, currency, settings\n    FROM businesses\n    WHERE slug = $1::text\n    LIMIT 1\n),\ninserted_customer AS (\n    INSERT INTO customers (business_id, phone, name)\n    SELECT\n        s.id,\n        $2::text,\n        COALESCE(NULLIF(TRIM($3::text), ''), 'Guest')\n    FROM shop s\n    ON CONFLICT (business_id, phone) DO NOTHING\n    RETURNING id, business_id, phone, name, location, preferences\n),\nresolved_customer AS (\n    SELECT id, business_id, phone, name, location, preferences\n    FROM inserted_customer\n    UNION ALL\n    SELECT c.id, c.business_id, c.phone, c.name, c.location, c.preferences\n    FROM customers c\n    JOIN shop s ON s.id = c.business_id\n    WHERE c.phone = $2::text\n      AND NOT EXISTS (SELECT 1 FROM inserted_customer)\n)\nSELECT\n    s.id AS business_id,\n    s.slug AS business_slug,\n    s.name AS business_name,\n    s.currency,\n    s.settings AS business_settings,\n    rc.id AS customer_id,\n    rc.phone AS customer_phone,\n    rc.name AS customer_name,\n    rc.location AS customer_location,\n    rc.preferences AS customer_preferences\nFROM shop s\nJOIN resolved_customer rc ON rc.business_id = s.id;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.body.business_slug || '').trim(), String($json.body.customer_phone || '').trim(), String($json.body.customer_name || '').trim() ] }}"
+        }
+      },
+      "id": "47851890-b530-4c23-913b-6889f6e548ea",
+      "name": "Load Shop & Customer",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -3008,
+        -976
+      ],
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-shop-found",
+              "leftValue": "={{ String($json.business_id || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "972514d9-45ed-4117-9c87-d513366654fb",
+      "name": "Shop Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -2784,
+        -976
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": false,\n  \"error\": \"Business not found for the given business_slug.\"\n}",
+        "options": {
+          "responseCode": 404
+        }
+      },
+      "id": "e5ae485e-eb57-4cb6-99c0-767e647b42ce",
+      "name": "Reply: Shop Not Found",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -2560,
+        -1072
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH existing_conv AS (\n    SELECT id, status, automation_paused, state, last_message_at AS prev_last_message_at\n    FROM conversations\n    WHERE business_id = $1::uuid\n      AND customer_id = $2::uuid\n      AND status IS DISTINCT FROM 'closed'\n    ORDER BY last_message_at DESC NULLS LAST, created_at DESC\n    LIMIT 1\n),\nnew_conv AS (\n    INSERT INTO conversations (business_id, customer_id, channel, last_message_at)\n    SELECT $1::uuid, $2::uuid, $3::text, NOW()\n    WHERE NOT EXISTS (SELECT 1 FROM existing_conv)\n    RETURNING id, status, automation_paused, state, NULL::timestamptz AS prev_last_message_at\n),\nconv AS (\n    SELECT id, status, automation_paused, state, prev_last_message_at FROM existing_conv\n    UNION ALL\n    SELECT id, status, automation_paused, state, prev_last_message_at FROM new_conv\n),\ndup_check AS (\n    SELECT EXISTS (\n        SELECT 1\n        FROM messages m\n        WHERE m.business_id = $1::uuid\n          AND NULLIF(TRIM($5::text), '') IS NOT NULL\n          AND m.channel_message_id = NULLIF(TRIM($5::text), '')\n    ) AS already_exists\n),\ninserted_msg AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        channel_message_id,\n        content,\n        metadata\n    )\n    SELECT\n        $1::uuid,\n        c.id,\n        $2::uuid,\n        'inbound',\n        NULLIF(TRIM($5::text), ''),\n        $4::text,\n        jsonb_build_object('channel', $3::text)\n    FROM conv c\n    CROSS JOIN dup_check d\n    WHERE NOT d.already_exists\n    ON CONFLICT DO NOTHING\n    RETURNING id, created_at\n),\ntouch_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW()\n    WHERE id = (SELECT id FROM conv LIMIT 1)\n      AND EXISTS (SELECT 1 FROM inserted_msg)\n    RETURNING id\n),\nrecent_msgs AS (\n    SELECT direction, content, created_at\n    FROM messages\n    WHERE business_id = $1::uuid\n      AND conversation_id = (SELECT id FROM conv LIMIT 1)\n    ORDER BY created_at DESC\n    LIMIT 6\n),\nordered_history AS (\n    SELECT COALESCE(\n        jsonb_agg(\n            jsonb_build_object(\n                'direction', direction,\n                'content', content,\n                'created_at', created_at\n            )\n            ORDER BY created_at ASC\n        ),\n        '[]'::jsonb\n    ) AS recent_history\n    FROM recent_msgs\n)\nSELECT\n    c.id AS conversation_id,\n    c.status AS conversation_status,\n    COALESCE(c.automation_paused, FALSE) AS automation_paused,\n    COALESCE(c.state, '{}'::jsonb) AS conversation_state,\n    im.id AS message_id,\n    (im.id IS NULL) AS is_duplicate,\n    oh.recent_history,\n    (\n        c.prev_last_message_at IS NULL\n        OR (c.prev_last_message_at AT TIME ZONE 'Africa/Lagos')::date <> (NOW() AT TIME ZONE 'Africa/Lagos')::date\n        OR (NOW() - c.prev_last_message_at) >= INTERVAL '6 hours'\n        OR TRIM(COALESCE($4::text, '')) ~* '^(hi|hello|hey|good\\s*(morning|afternoon|evening)|how\\s*far|yo)\\y'\n    ) AS should_greet\nFROM conv c\nLEFT JOIN inserted_msg im ON TRUE\nCROSS JOIN ordered_history oh;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $json.customer_id, String($('Webhook (Incoming Chat)').first().json.body?.channel || 'web').trim().toLowerCase() || 'web', String($('Webhook (Incoming Chat)').first().json.body?.message || '').trim(), String($('Webhook (Incoming Chat)').first().json.body?.channel_message_id || '').trim() ] }}"
+        }
+      },
+      "id": "c5a86270-dea9-4a4f-8482-4ad3f1f23cba",
+      "name": "Save Message & Load Memory",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -2560,
+        -880
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-is-duplicate",
+              "leftValue": "={{ Boolean($json.is_duplicate) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-is-paused",
+              "leftValue": "={{ Boolean($json.automation_paused) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "id": "4174b303-d4b9-454a-87d6-df53f29f40af",
+      "name": "Skip Duplicate or Paused?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -2336,
+        -880
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, skipped: true, reason: $json.is_duplicate ? 'duplicate_message' : 'automation_paused', conversation_id: $json.conversation_id, message_id: $json.message_id || null }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "be60f85b-e41e-4f7a-8b3d-7c62aae51548",
+      "name": "Reply: Skipped (Duplicate or Paused)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1680,
+        -1280
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Shop: {{ $('Load Shop & Customer').first().json.business_name }} ({{ $('Load Shop & Customer').first().json.currency }})\nCustomer: {{ $('Load Shop & Customer').first().json.customer_name }} | Location: {{ $('Load Shop & Customer').first().json.customer_location || 'unknown' }}\nSaved Conversation State: {{ JSON.stringify($json.conversation_state || {}) }}\nRecent Chat History (oldest to newest): {{ JSON.stringify($json.recent_history || []) }}\n\nLatest Customer Message:\n{{ $('Webhook (Incoming Chat)').first().json.body.message }}",
+        "needsFallback": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are the strict intent router for a multi-store e-commerce sales operating system. Never invent prices, stock counts, payment details, or order statuses.\n\nClassify the customer's LATEST message into exactly ONE of these intents using recent chat history and Saved Conversation State:\n- PRODUCT_SEARCH: asking to see products, collections, categories, prices, colors, sizes, occasions, stock availability, or saying \"show me more\" / \"next\" while browsing products.\n- CART: selecting a previously displayed product by number or name to buy/reserve, adding/removing items, viewing cart, or cancelling an active/pending order.\n- CHECKOUT: ready to pay, asking for payment link or account details, or providing/confirming delivery details when Saved Conversation State shows an active cart (`state.cart` is non-empty) or recent context shows checkout waiting for a delivery address.\n- ORDER_STATUS: asking about an existing order, past orders, order history, total amount ordered/spent, payment confirmation, or delivery tracking.\n- FAQ: general greeting, identity questions, store location, delivery availability or fees for any location (ONLY when `state.cart` is empty), business hours, return policy, off-topic or unrelated item questions (e.g., \"do you sell rice/yam?\"), casual chat, AND rude, angry, or abusive messages where the customer has NOT asked for a human.\n- HUMAN: ONLY when the customer explicitly asks to speak with a human, real person, live agent, customer care, staff, manager, or store owner.\n\nReturn ONLY raw valid JSON (no markdown fences, no extra text) with this exact shape:\n{\n  \"intent\": \"PRODUCT_SEARCH\",\n  \"confidence\": 0.95,\n  \"entities\": {\n    \"browse_mode\": null,\n    \"items\": [],\n    \"category\": null,\n    \"color\": null,\n    \"size\": null,\n    \"max_price\": null,\n    \"min_price\": null,\n    \"occasion\": null,\n    \"product_name\": null,\n    \"quantity\": null,\n    \"delivery_area\": null,\n    \"selected_option\": null,\n    \"cancel_order\": false\n  },\n  \"reasoning\": \"Short one-sentence reason\"\n}\n\nCRITICAL EXTRACTION RULES:\n1. BROWSE_MODE (for PRODUCT_SEARCH):\n  - \"overview\": Customer generally asks what the store sells or has available without naming a category or product (e.g., \"What do you have?\", \"What do you sell?\", \"Show me your collections\", \"What products do you have in stock?\").\n  - \"all_paginated\": Customer explicitly asks to see everything/all products (e.g., \"Show me everything\", \"Show me all products\", \"List all your items\", \"I want to see your full catalogue\").\n  - \"category_paginated\": Customer wants to browse a broad category without naming a specific product (e.g., \"Show me dresses\", \"What gowns do you have?\", \"Show me bags\", \"I need shoes\", \"I need a gown for my birthday\"), OR selects a category by name/number after a category overview.\n  - \"next_page\": Customer asks for the next batch of items while browsing (e.g., \"Show me more\", \"Next\", \"See more\", \"More dresses\", \"Next page\", \"Continue\"). Only use when Saved Conversation State confirms an active browsing session (`browse_state.active == true`); otherwise classify as FAQ and ask what they would like to see.\n  - null: Customer searches for a specific product name, specific color/size/price filter, or asks if a specific item is in stock.\n\n2. ITEMS ARRAY & PRODUCT EXTRACTION:\n  - Return `\"items\": []` whenever no specific products are mentioned. NEVER create an item object containing only null values.\n  - When specific products ARE mentioned, extract ONE object per distinct product inside `items` with shape:\n    `{\"product_name\": null, \"category\": null, \"color\": null, \"size\": null, \"quantity\": null, \"max_price\": null, \"min_price\": null, \"occasion\": null}`\n  - NEVER put size or color inside `product_name` (put \"Red Velvet Birthday Dress\" in `product_name`, \"42\" in `size`, \"red\" in `color`).\n  - When a specific `product_name` IS given, leave `category` and `occasion` as null unless explicitly needed.\n  - Extract explicitly stated purchase quantities (e.g., \"5 pieces\" -> `quantity: 5`). Do not confuse displayed option numbers with purchase quantities.\n\n3. CATEGORY & OCCASION NORMALIZATION:\n  - Normalize Nigerian fashion synonyms for `category`:\n    - \"dress\", \"dresses\", \"gown\", \"gowns\", \"maxi\", \"midi\", \"evening gown\", \"party dress\" -> \"dress\"\n    - \"shoe\", \"shoes\", \"footwear\", \"heels\", \"sneakers\", \"sandals\", \"slippers\", \"boots\" -> \"shoes\"\n    - \"bag\", \"bags\", \"handbag\", \"handbags\", \"tote\", \"purse\", \"clutch\" -> \"bag\"\n    - \"earring\", \"earrings\", \"necklace\", \"jewellery\", \"jewelry\", \"bracelet\", \"accessories\" -> \"accessories\"\n  - Normalize `occasion`: \"birthday\", \"wedding\", \"office\", \"party\", \"dinner\", \"casual\".\n  - Example: \"I need a gown for my birthday\" -> `browse_mode: \"category_paginated\"`, `category: \"dress\"`, `occasion: \"birthday\"`, `items: []`.\n\n4. CART vs PRODUCT_SEARCH (NUMBERED REPLIES):\n  - Check `Saved Conversation State`:\n    - If `browse_state.active == true` and `browse_state.last_view == \"overview\"`, a number or category name reply is `PRODUCT_SEARCH` with `browse_mode: \"category_paginated\"` and the chosen `category`.\n    - If `browse_state.active == true` and `browse_state.last_view == \"list\"`, selecting a displayed product by number or name to buy/reserve is `CART`.\n  - Set `\"cancel_order\": true` and route to `CART` whenever the customer explicitly wants to cancel, drop, void, or abandon an active/pending order.\n\n5. GENERAL, ACTIVE CART & LOCATION RULES:\n  - Convert shorthand currency like '50k' to 50000 (numeric, no symbols).\n  - Use null for missing entities.\n  - NEVER classify a message as HUMAN solely for insults, anger, or swearing; route those to FAQ unless the customer explicitly asks for a human.\n  - ACTIVE CART RULE: If `state.cart` is non-empty (has 1 or more items) and the customer sends a location, area, or delivery address (e.g., \"Lekki\", \"Ikeja\", \"Victoria Island\", \"Abuja\", \"Yaba\", \"Onitsha\"), ALWAYS classify the intent as `CHECKOUT` (or `CART`) and populate `entities.delivery_area`. Do NOT classify it as `FAQ`.\n  - Only route standalone location names (e.g., \"Onitsha\", \"Lekki\") to FAQ when `state.cart` is empty AND recent history does not show an active checkout waiting for delivery details."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "6d8ecd75-ef72-4d90-80ed-1176893b0070",
+      "name": "AI Router (Basic LLM Chain)",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        -2736,
+        -592
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 5000,
+      "maxTries": 5
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "id": "6e7e6ee4-cf39-47ee-b776-e7834c01cbf8",
+      "name": "Gemini Primary Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        -2720,
+        -368
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-2.5-flash-lite",
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "id": "c598f3ec-95ad-4671-b125-6226fe371d8f",
+      "name": "Gemini Fallback Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        -2592,
+        -368
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const shop = $('Load Shop & Customer').first().json;\nconst mem = $('Save Message & Load Memory').first().json;\nconst req = $('Webhook (Incoming Chat)').first().json.body || {};\n\nconst rawMsg = req.message ?? mem.incoming_message ?? '';\nconst msg = String(rawMsg || '').trim();\nconst msgLower = msg.toLowerCase();\n\nconst rawText = String($input.first().json.text || $input.first().json.output || '').trim();\nconst cleaned = rawText.replace(/^```(?:json)?\\s*/i, '').replace(/\\s*```$/i, '').trim();\n\nconst allowedIntents = ['PRODUCT_SEARCH', 'CART', 'CHECKOUT', 'ORDER_STATUS', 'FAQ', 'HUMAN'];\nconst allowedBrowseModes = ['overview', 'all_paginated', 'category_paginated', 'next_page'];\nlet parsed = null;\nlet fallbackUsed = false;\n\ntry {\n  const start = cleaned.indexOf('{');\n  const end = cleaned.lastIndexOf('}');\n  const jsonSlice = (start !== -1 && end !== -1 && end > start) ? cleaned.slice(start, end + 1) : cleaned;\n  parsed = JSON.parse(jsonSlice);\n} catch (e) {\n  fallbackUsed = true;\n}\n\nlet intent = parsed && typeof parsed.intent === 'string' ? parsed.intent.trim().toUpperCase() : 'FAQ';\nif (!allowedIntents.includes(intent)) {\n  intent = 'FAQ';\n  fallbackUsed = true;\n}\n\nlet confidence = parsed && typeof parsed.confidence === 'number' ? parsed.confidence : 0;\nif (Number.isNaN(confidence) || confidence < 0 || confidence > 1) {\n  confidence = 0;\n}\n\nif (confidence < 0.55) {\n  intent = 'FAQ';\n  fallbackUsed = true;\n}\n\nconst rawEntities = (parsed && parsed.entities && typeof parsed.entities === 'object') ? parsed.entities : {};\nconst cancelOrder = Boolean(rawEntities.cancel_order);\n\nif (cancelOrder && intent !== 'HUMAN') {\n  intent = 'CART';\n}\n\nconst rawSelected = Array.isArray(rawEntities.selected_options)\n  ? rawEntities.selected_options\n  : (rawEntities.selected_option !== null && rawEntities.selected_option !== undefined ? [rawEntities.selected_option] : []);\n\nconst selectedOptions = [...new Set(\n  rawSelected\n    .map(v => Number(String(v).match(/\\d+/)?.[0]))\n    .filter(n => Number.isInteger(n) && n > 0)\n)];\n\nconst rawItems = Array.isArray(rawEntities.items) ? rawEntities.items : [];\nconst items = rawItems\n  .filter(it => it && typeof it === 'object' && (it.product_name || it.category || it.color || it.size))\n  .map(it => ({\n    product_name: it.product_name ?? null,\n    category: it.category ?? null,\n    color: it.color ?? null,\n    size: it.size ?? null,\n    quantity: typeof it.quantity === 'number' ? it.quantity : (it.quantity ? Number(it.quantity) || null : null),\n    max_price: typeof it.max_price === 'number' ? it.max_price : (it.max_price ? Number(it.max_price) || null : null),\n    min_price: typeof it.min_price === 'number' ? it.min_price : (it.min_price ? Number(it.min_price) || null : null),\n    occasion: it.occasion ?? null\n  }));\n\nconst firstItem = items[0] || {};\nconst browseMode = allowedBrowseModes.includes(rawEntities.browse_mode) ? rawEntities.browse_mode : null;\n\nconst entities = {\n  browse_mode: browseMode,\n  items,\n  category: rawEntities.category ?? firstItem.category ?? null,\n  color: rawEntities.color ?? firstItem.color ?? null,\n  size: rawEntities.size ?? firstItem.size ?? null,\n  max_price: typeof rawEntities.max_price === 'number' ? rawEntities.max_price : (rawEntities.max_price ? Number(rawEntities.max_price) || null : (firstItem.max_price ?? null)),\n  min_price: typeof rawEntities.min_price === 'number' ? rawEntities.min_price : (rawEntities.min_price ? Number(rawEntities.min_price) || null : (firstItem.min_price ?? null)),\n  occasion: rawEntities.occasion ?? firstItem.occasion ?? null,\n  product_name: rawEntities.product_name ?? firstItem.product_name ?? null,\n  quantity: typeof rawEntities.quantity === 'number' ? rawEntities.quantity : (firstItem.quantity ?? null),\n  delivery_area: rawEntities.delivery_area ?? null,\n  selected_option: rawEntities.selected_option ?? (selectedOptions[0] ?? null),\n  selected_options: selectedOptions,\n  msg_lower: msgLower,\n  cancel_order: cancelOrder\n};\n\nreturn [{\n  json: {\n    ok: true,\n    stage: 'WF-01_ROUTED',\n    business_id: shop.business_id,\n    business_slug: shop.business_slug,\n    business_name: shop.business_name,\n    currency: shop.currency,\n    business_settings: shop.business_settings,\n    customer_id: shop.customer_id,\n    customer_name: shop.customer_name,\n    customer_phone: shop.customer_phone,\n    conversation_id: mem.conversation_id,\n    conversation_state: mem.conversation_state || {},\n    message_id: mem.message_id,\n    should_greet: Boolean(mem.should_greet),\n    incoming_message: msg,\n    msg_lower: msgLower,\n    intent,\n    confidence,\n    fallback_used: fallbackUsed,\n    entities,\n    reasoning: (parsed && typeof parsed.reasoning === 'string') ? parsed.reasoning : ''\n  }\n}];"
+      },
+      "id": "f3b5215b-c0ea-467f-aef2-4f6841592d2a",
+      "name": "Parse & Guard AI JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2384,
+        -592
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-product-search",
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "PRODUCT_SEARCH",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "PRODUCT_SEARCH"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-cart",
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "CART",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "CART"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-checkout",
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "CHECKOUT",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "CHECKOUT"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-order-status",
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "ORDER_STATUS",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ORDER_STATUS"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-faq",
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "FAQ",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "FAQ"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "route-human",
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "HUMAN",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "HUMAN"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "b8536374-7bc1-482c-bfc9-b1eeb4fc8356",
+      "name": "Switch (Intent Router)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -2176,
+        -672
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "8b38bff5-f4c8-4d43-b482-ebbe6b022399",
+      "name": "Respond to Webhook (WF-01 Test)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1760,
+        -672
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "3AwgHd5J721wDBDz",
+          "mode": "list",
+          "cachedResultUrl": "/workflow/3AwgHd5J721wDBDz",
+          "cachedResultName": "WF-02: Product Search & Live Stock"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        -1984,
+        -896
+      ],
+      "id": "3e236560-ba6d-4d3a-8800-147dab815bde",
+      "name": "Call 'WF-02: Product Search & Live Stock'"
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "MqFu3wBlmewCyLUF",
+          "mode": "list",
+          "cachedResultUrl": "/workflow/MqFu3wBlmewCyLUF",
+          "cachedResultName": "WF-03: Cart, Checkout & Reservation"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        -1984,
+        -704
+      ],
+      "id": "929a613f-7b1e-466c-8513-83f0a4ddd2f0",
+      "name": "Call 'WF-03: Cart, Checkout & Reservation'"
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "tHkAvARzP3aRPP6z",
+          "mode": "list",
+          "cachedResultUrl": "/workflow/tHkAvARzP3aRPP6z",
+          "cachedResultName": "WF-04B: Order Status Tracker"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        -1984,
+        -512
+      ],
+      "id": "d308ee02-d069-49e7-a0a7-dfdd4061f3ae",
+      "name": "Call 'WF-04B: Order Status Tracker'"
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "wQIKATe43CI46ZVb",
+          "mode": "list",
+          "cachedResultUrl": "/workflow/wQIKATe43CI46ZVb",
+          "cachedResultName": "WF-05B: FAQ & Human Escalation"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        -1984,
+        -320
+      ],
+      "id": "6fab1268-a9b6-41fa-abb0-ed70f7132eda",
+      "name": "Call 'WF-05B: FAQ & Human Escalation'"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "5322a361-f962-4a7d-b0bb-399ffeeeb0d2",
+              "leftValue": "={{ Boolean($json.is_duplicate) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -2144,
+        -1040
+      ],
+      "id": "482a2948-7be9-45d9-a60b-76b0147a182a",
+      "name": "Is Duplicate?"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "72213b7e-e5d8-4ae5-94cb-b4be352a5dd1",
+              "leftValue": "={{ String($('Webhook (Incoming Chat)').first().json.body.message || $json.incoming_message || '').trim().toLowerCase() }}",
+              "rightValue": "bot",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -1888,
+        -1040
+      ],
+      "id": "328574bc-bad6-4a91-ab10-ad82970cd396",
+      "name": "Check BOT Resume Keyword"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE conversations\nSET automation_paused = FALSE,\n    status = 'open',\n    last_message_at = NOW(),\n    state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n        'resumed_by', 'customer_bot_keyword',\n        'resumed_at', NOW()\n    )\nWHERE id = $1::uuid\nRETURNING id AS conversation_id, automation_paused, status;",
+        "options": {
+          "queryReplacement": "={{ [ $json.conversation_id || $('Load Shop & Customer').first().json.conversation_id ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -1680,
+        -1056
+      ],
+      "id": "1970c6b7-b377-453d-a971-789b1f126a76",
+      "name": "Execute a SQL query",
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, workflow: 'WF-01', intent: 'RESUME_BOT', automation_paused: false, conversation_id: $json.conversation_id, reply: 'Welcome back! Your virtual shopping assistant is active again. What outfit, color, size, or budget can I help you with today?' }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "a53354ef-17ce-43a9-9d88-b59267f61e76",
+      "name": "Reply: Bot Resumed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1472,
+        -1056
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook (Incoming Chat)": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "Load Shop & Customer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply: Invalid Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Shop & Customer": {
+      "main": [
+        [
+          {
+            "node": "Shop Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shop Found?": {
+      "main": [
+        [
+          {
+            "node": "Save Message & Load Memory",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply: Shop Not Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Message & Load Memory": {
+      "main": [
+        [
+          {
+            "node": "Skip Duplicate or Paused?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip Duplicate or Paused?": {
+      "main": [
+        [
+          {
+            "node": "Is Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Router (Basic LLM Chain)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Router (Basic LLM Chain)": {
+      "main": [
+        [
+          {
+            "node": "Parse & Guard AI JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Primary Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Router (Basic LLM Chain)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Fallback Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Router (Basic LLM Chain)",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Parse & Guard AI JSON": {
+      "main": [
+        [
+          {
+            "node": "Switch (Intent Router)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch (Intent Router)": {
+      "main": [
+        [
+          {
+            "node": "Call 'WF-02: Product Search & Live Stock'",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call 'WF-03: Cart, Checkout & Reservation'",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call 'WF-03: Cart, Checkout & Reservation'",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call 'WF-04B: Order Status Tracker'",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call 'WF-05B: FAQ & Human Escalation'",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call 'WF-05B: FAQ & Human Escalation'",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call 'WF-05B: FAQ & Human Escalation'",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call 'WF-02: Product Search & Live Stock'": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook (WF-01 Test)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call 'WF-03: Cart, Checkout & Reservation'": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook (WF-01 Test)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call 'WF-04B: Order Status Tracker'": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook (WF-01 Test)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call 'WF-05B: FAQ & Human Escalation'": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook (WF-01 Test)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Reply: Skipped (Duplicate or Paused)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check BOT Resume Keyword",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check BOT Resume Keyword": {
+      "main": [
+        [
+          {
+            "node": "Execute a SQL query",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply: Skipped (Duplicate or Paused)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute a SQL query": {
+      "main": [
+        [
+          {
+            "node": "Reply: Bot Resumed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
