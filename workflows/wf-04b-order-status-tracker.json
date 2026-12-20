@@ -1,0 +1,217 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "928d0dcd-c32c-4456-bd16-e068598884b3",
+      "name": "When Executed by Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -112,
+        -16
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH matched_orders AS (\n    SELECT\n        o.id AS order_id,\n        o.order_number,\n        o.status,\n        o.subtotal,\n        o.delivery_fee,\n        o.total_amount,\n        o.currency,\n        o.delivery_address,\n        o.created_at,\n        o.updated_at\n    FROM orders o\n    WHERE o.business_id = $1::uuid\n      AND o.customer_id = $2::uuid\n      AND (\n          NULLIF(TRIM($3::text), '') IS NULL\n          OR UPPER(o.order_number) = UPPER(TRIM($3::text))\n      )\n    ORDER BY o.created_at DESC\n    LIMIT 3\n),\nall_customer_orders AS (\n    SELECT\n        o.id,\n        o.order_number,\n        o.status,\n        o.total_amount,\n        o.currency,\n        o.delivery_address,\n        o.created_at,\n        COALESCE((\n            SELECT jsonb_agg(\n                jsonb_build_object(\n                    'product_id', oi.product_id,\n                    'variant_id', oi.variant_id,\n                    'product_name', oi.product_name,\n                    'variant_name', oi.variant_name,\n                    'quantity', oi.quantity,\n                    'unit_price', oi.unit_price,\n                    'line_total', oi.line_total\n                )\n            )\n            FROM order_items oi\n            WHERE oi.order_id = o.id\n              AND oi.business_id = $1::uuid\n        ), '[]'::jsonb) AS items\n    FROM orders o\n    WHERE o.business_id = $1::uuid\n      AND o.customer_id = $2::uuid\n    ORDER BY o.created_at DESC\n),\norder_totals AS (\n    SELECT\n        COUNT(*) FILTER (WHERE status IN ('paid', 'processing', 'dispatched', 'completed', 'delivered'))::int AS paid_orders_count,\n        COALESCE(SUM(total_amount) FILTER (WHERE status IN ('paid', 'processing', 'dispatched', 'completed', 'delivered')), 0)::numeric AS paid_orders_total,\n        COUNT(*) FILTER (\n            WHERE status IN ('paid', 'processing', 'dispatched', 'completed', 'delivered')\n              AND (created_at AT TIME ZONE 'Africa/Lagos')::date = (NOW() AT TIME ZONE 'Africa/Lagos')::date\n        )::int AS today_paid_orders_count,\n        COALESCE(SUM(total_amount) FILTER (\n            WHERE status IN ('paid', 'processing', 'dispatched', 'completed', 'delivered')\n              AND (created_at AT TIME ZONE 'Africa/Lagos')::date = (NOW() AT TIME ZONE 'Africa/Lagos')::date\n        ), 0)::numeric AS today_paid_total,\n        COUNT(*) FILTER (WHERE status = 'pending_payment')::int AS pending_orders_count,\n        COALESCE(SUM(total_amount) FILTER (WHERE status = 'pending_payment'), 0)::numeric AS pending_orders_total,\n        COUNT(*)::int AS all_orders_count,\n        COALESCE((\n            SELECT jsonb_agg(\n                jsonb_build_object(\n                    'order_number', aco.order_number,\n                    'status', aco.status,\n                    'total_amount', aco.total_amount,\n                    'currency', aco.currency,\n                    'delivery_address', aco.delivery_address,\n                    'is_today_lagos', ((aco.created_at AT TIME ZONE 'Africa/Lagos')::date = (NOW() AT TIME ZONE 'Africa/Lagos')::date),\n                    'items', aco.items\n                )\n                ORDER BY aco.created_at DESC\n            )\n            FROM all_customer_orders aco\n            WHERE aco.status IN ('paid', 'processing', 'dispatched', 'completed', 'delivered')\n        ), '[]'::jsonb) AS paid_orders,\n        COALESCE((\n            SELECT jsonb_agg(\n                jsonb_build_object(\n                    'order_number', aco.order_number,\n                    'status', aco.status,\n                    'total_amount', aco.total_amount,\n                    'currency', aco.currency,\n                    'delivery_address', aco.delivery_address,\n                    'is_today_lagos', ((aco.created_at AT TIME ZONE 'Africa/Lagos')::date = (NOW() AT TIME ZONE 'Africa/Lagos')::date),\n                    'items', aco.items\n                )\n                ORDER BY aco.created_at DESC\n            )\n            FROM all_customer_orders aco\n            WHERE aco.status = 'pending_payment'\n        ), '[]'::jsonb) AS pending_orders\n    FROM all_customer_orders\n)\nSELECT\n    COALESCE((SELECT COUNT(*)::int FROM matched_orders), 0) AS total_orders,\n    COALESCE(\n        (\n            SELECT jsonb_agg(\n                jsonb_build_object(\n                    'order_id', mo.order_id,\n                    'order_number', mo.order_number,\n                    'status', mo.status,\n                    'subtotal', mo.subtotal,\n                    'delivery_fee', mo.delivery_fee,\n                    'total_amount', mo.total_amount,\n                    'currency', mo.currency,\n                    'delivery_address', mo.delivery_address,\n                    'created_at_lagos', TO_CHAR(mo.created_at AT TIME ZONE 'Africa/Lagos', 'Mon DD, FMHH12:MI AM') || ' WAT',\n                    'items', COALESCE((\n                        SELECT jsonb_agg(\n                            jsonb_build_object(\n                                'product_id', oi.product_id,\n                                'variant_id', oi.variant_id,\n                                'product_name', oi.product_name,\n                                'variant_name', oi.variant_name,\n                                'quantity', oi.quantity,\n                                'unit_price', oi.unit_price,\n                                'line_total', oi.line_total\n                            )\n                        )\n                        FROM order_items oi\n                        WHERE oi.order_id = mo.order_id\n                          AND oi.business_id = $1::uuid\n                    ), '[]'::jsonb),\n                    'active_hold_expires_lagos', (\n                        SELECT TO_CHAR(MIN(ir.expires_at) AT TIME ZONE 'Africa/Lagos', 'FMHH12:MI AM') || ' WAT'\n                        FROM inventory_reservations ir\n                        WHERE ir.order_id = mo.order_id\n                          AND ir.business_id = $1::uuid\n                          AND ir.status = 'active'\n                          AND ir.expires_at > NOW()\n                    ),\n                    'hold_expired', EXISTS (\n                        SELECT 1\n                        FROM inventory_reservations ir\n                        WHERE ir.order_id = mo.order_id\n                          AND ir.business_id = $1::uuid\n                          AND (ir.status = 'expired' OR (ir.status = 'active' AND ir.expires_at <= NOW()))\n                    ),\n                    'payment_reference', (\n                        SELECT p.reference\n                        FROM payments p\n                        WHERE p.order_id = mo.order_id\n                          AND p.business_id = $1::uuid\n                          AND p.status = 'verified'\n                        ORDER BY p.verified_at DESC NULLS LAST\n                        LIMIT 1\n                    )\n                )\n                ORDER BY mo.created_at DESC\n            )\n            FROM matched_orders mo\n        ),\n        '[]'::jsonb\n    ) AS orders,\n    jsonb_build_object(\n        'all_orders_count', ot.all_orders_count,\n        'paid_orders_count', ot.paid_orders_count,\n        'paid_orders_total', ot.paid_orders_total,\n        'today_paid_orders_count', ot.today_paid_orders_count,\n        'today_paid_total', ot.today_paid_total,\n        'pending_orders_count', ot.pending_orders_count,\n        'pending_orders_total', ot.pending_orders_total,\n        'paid_orders', ot.paid_orders,\n        'pending_orders', ot.pending_orders\n    ) AS history_summary\nFROM order_totals ot;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $json.customer_id, String($json.entities?.order_number || ($json.incoming_message || '').match(/ORD-[A-Z0-9-]+/i)?.[0] || '') ] }}"
+        }
+      },
+      "id": "f8018945-0e6d-40f8-a439-52ecdb350a6c",
+      "name": "Fetch Customer Orders",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        160,
+        -16
+      ],
+      "retryOnFail": true,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Shop Name: {{ $('When Executed by Another Workflow').first().json.business_name }}\nBrand Tone: {{ $('When Executed by Another Workflow').first().json.business_settings?.tone || 'warm, polite, helpful sales assistant' }}\nCustomer Name: {{ $('When Executed by Another Workflow').first().json.customer_name || 'Customer' }}\nCustomer Question: {{ $('When Executed by Another Workflow').first().json.incoming_message }}\nGreeting Rule: {{ $('When Executed by Another Workflow').first().json.should_greet ? 'ALLOWED - open with a brief, warm greeting.' : 'FORBIDDEN - do NOT say Hello, Hi, Hey, Welcome, or any greeting. Answer directly.' }}\n\nVerified Customer Orders ({{ $json.total_orders }}):\n{{ JSON.stringify($json.orders || [], null, 2) }}\n\nVerified Paid & Pending Order History Summary:\n{{ JSON.stringify($json.history_summary || {}, null, 2) }}\n\nWrite the customer-facing order status reply now.",
+        "needsFallback": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are a sales assistant replying to a customer asking about their order status, order history, or total spend. Follow the Brand Tone provided.\n\nSTRICT RULES (NEVER VIOLATE):\n1. Use ONLY the exact order_number, status, items, total_amount, delivery_address, active_hold_expires_lagos, hold_expired, payment_reference, and history_summary fields provided. Never invent delivery dates, courier names, tracking numbers, or totals.\n2. Format NGN amounts with ₦ and commas, omitting \".00\" on whole numbers (e.g., ₦8,500).\n3. For order history or totals:\n   - If the customer asks what they ordered \"today\", report ONLY paid/confirmed orders where is_today_lagos is true and use history_summary.today_paid_total (if today_paid_orders_count is 0, clearly state they have ₦0 in paid orders today).\n   - If the customer asks for everything they have ever ordered or their total spend, list their confirmed/paid orders and report history_summary.paid_orders_total.\n   - Never mix unpaid/pending_payment orders into paid totals; if history_summary.pending_orders_count > 0, mention their pending unpaid order(s) and pending_orders_total separately so they have the full picture.\n4. Explain each status accurately:\n   - 'paid': confirm payment is verified (mention payment_reference if present) and the order is queued for packing/dispatch.\n   - 'processing': confirm the order is being prepared.\n   - 'dispatched': confirm the order has been sent out for delivery to delivery_address.\n   - 'completed': confirm the order has been delivered.\n   - 'pending_payment' with active_hold_expires_lagos: explain payment is still pending and stock is held until active_hold_expires_lagos.\n   - 'pending_payment' with hold_expired true: explain the 30-minute reservation expired and ask if they would like to check live stock and place a fresh order.\n   - 'fraud_review': politely let them know their payment is under quick manual verification by the team and someone will follow up shortly.\n   - 'cancelled': confirm the order was cancelled.\n5. If total_orders is 0 and history_summary.all_orders_count is 0: politely let them know no matching order was found under their phone number yet and ask if they have a different order number or want to browse available items.\n6. GREETING CONTROL: Follow the `Greeting Rule` in the prompt strictly. If ALLOWED, open with a brief, warm greeting. If FORBIDDEN, NEVER start with \"Hello\", \"Hi\", \"Hey\", \"Good morning/afternoon/evening\", or \"Welcome\"—jump straight into their order details.\n7. Keep the reply warm, clear, and under 150 words. No JSON or code blocks."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "40c0ba2c-75a9-445f-a7db-9086c9845eeb",
+      "name": "Generate Order Status Reply",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        432,
+        -16
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "5b35f069-2230-4463-9101-b8ab1750d445",
+      "name": "Gemini Primary Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        352,
+        224
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "66477f10-c2f1-4f8e-862d-d6abdd885223",
+      "name": "Gemini Fallback Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        576,
+        224
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH inserted_reply AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        content,\n        metadata\n    )\n    VALUES (\n        $1::uuid,\n        $2::uuid,\n        $3::uuid,\n        'outbound',\n        $4::text,\n        $5::jsonb\n    )\n    RETURNING id, created_at\n),\nhistory_options AS (\n    SELECT COALESCE(\n        jsonb_agg(\n            jsonb_build_object(\n                'option_number', rn,\n                'product_id', item->>'product_id',\n                'variant_id', item->>'variant_id',\n                'product_name', item->>'product_name',\n                'variant_name', item->>'variant_name',\n                'unit_price', (item->>'unit_price')::numeric\n            )\n            ORDER BY rn\n        ),\n        '[]'::jsonb\n    ) AS options\n    FROM (\n        SELECT DISTINCT ON (item->>'variant_id')\n            item,\n            ROW_NUMBER() OVER () AS rn\n        FROM jsonb_array_elements(COALESCE($6::jsonb, '[]'::jsonb)) AS ord,\n             jsonb_array_elements(COALESCE(ord->'items', '[]'::jsonb)) AS item\n        WHERE item->>'variant_id' IS NOT NULL\n    ) deduped\n),\nupdated_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW(),\n        state = CASE\n            WHEN jsonb_array_length((SELECT options FROM history_options)) > 0\n            THEN COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n                'last_shown_options', (SELECT options FROM history_options),\n                'updated_at', NOW()\n            )\n            ELSE state\n        END\n    WHERE id = $2::uuid\n      AND business_id = $1::uuid\n    RETURNING id\n)\nSELECT id AS outbound_message_id, created_at\nFROM inserted_reply;",
+        "options": {
+          "queryReplacement": "={{ [ $('When Executed by Another Workflow').first().json.business_id, $('When Executed by Another Workflow').first().json.conversation_id, $('When Executed by Another Workflow').first().json.customer_id, String($json.text || $json.output || '').trim(), JSON.stringify({ workflow: 'WF-04B', intent: 'ORDER_STATUS', total_orders: $('Fetch Customer Orders').first().json.total_orders }), JSON.stringify($('Fetch Customer Orders').first().json.history_summary?.paid_orders || []) ] }}"
+        }
+      },
+      "id": "92825899-2285-4f7f-83f5-928b7e492c55",
+      "name": "Save Outbound Reply",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        752,
+        -16
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('When Executed by Another Workflow').first().json;\nconst fetched = $('Fetch Customer Orders').first().json;\nconst replyText = String($('Generate Order Status Reply').first().json.text || $('Generate Order Status Reply').first().json.output || '').trim();\nconst saved = $input.first().json;\n\nreturn [{\n  json: {\n    ok: true,\n    workflow: 'WF-04B',\n    intent: 'ORDER_STATUS',\n    business_id: ctx.business_id,\n    business_name: ctx.business_name,\n    customer_id: ctx.customer_id,\n    customer_name: ctx.customer_name,\n    conversation_id: ctx.conversation_id,\n    inbound_message_id: ctx.message_id,\n    outbound_message_id: saved.outbound_message_id,\n    total_orders: fetched.total_orders,\n    orders: fetched.orders,\n    reply: replyText\n  }\n}];"
+      },
+      "id": "7424f16a-6376-43a3-b079-5428da689929",
+      "name": "Format WF-04B Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1008,
+        -16
+      ]
+    }
+  ],
+  "connections": {
+    "When Executed by Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Fetch Customer Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Customer Orders": {
+      "main": [
+        [
+          {
+            "node": "Generate Order Status Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Order Status Reply": {
+      "main": [
+        [
+          {
+            "node": "Save Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Primary Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate Order Status Reply",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Fallback Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generate Order Status Reply",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Save Outbound Reply": {
+      "main": [
+        [
+          {
+            "node": "Format WF-04B Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+  }
+}
