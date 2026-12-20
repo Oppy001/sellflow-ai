@@ -1,0 +1,531 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "sellflow-payment",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "83d9bc1b-ffac-46d7-9d40-1961f69768dc",
+      "name": "Payment Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1440,
+        -192
+      ],
+      "webhookId": "sellflow-payment-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Set to false when switching to Live Mode so only signed Paystack webhooks are accepted\nconst ALLOW_MOCK_PAYMENTS = true;\n\nconst raw = ($json.body && typeof $json.body === 'object') ? $json.body : $json;\nconst hasSignature = Boolean($json.has_signature);\nconst incomingSig = String($json.incoming_sig || '').trim().toLowerCase();\nconst computedHmac = String($json.computed_hmac || '').trim().toLowerCase();\nconst signatureValid = hasSignature && incomingSig.length > 0 && incomingSig === computedHmac;\n\nconst isPaystackEvent = typeof raw.event === 'string' && raw.data && typeof raw.data === 'object';\nconst isPaystackChargeSuccess = raw.event === 'charge.success' && raw.data && typeof raw.data === 'object';\nconst claimsPaystack = isPaystackEvent || hasSignature || String(raw.provider || '').trim().toLowerCase() === 'paystack';\n\n// 1. Block unsigned or tampered Paystack requests\nif (claimsPaystack && !signatureValid) {\n  return [{\n    json: {\n      valid: false,\n      auth_failed: true,\n      ignore_event: false,\n      error: 'Invalid or missing Paystack webhook signature'\n    }\n  }];\n}\n\n// 2. Acknowledge non-charge.success Paystack events (e.g. charge.failed) cleanly\nif (isPaystackEvent && !isPaystackChargeSuccess) {\n  return [{\n    json: {\n      valid: false,\n      auth_failed: false,\n      ignore_event: true,\n      error: `Ignored Paystack event: ${raw.event}`\n    }\n  }];\n}\n\n// 3. Block mock payloads if ALLOW_MOCK_PAYMENTS is disabled\nif (!claimsPaystack && !ALLOW_MOCK_PAYMENTS) {\n  return [{\n    json: {\n      valid: false,\n      auth_failed: true,\n      ignore_event: false,\n      error: 'Mock payments are disabled'\n    }\n  }];\n}\n\nconst business_slug = isPaystackChargeSuccess\n  ? String(raw.data?.metadata?.business_slug || '').trim()\n  : String(raw.business_slug || '').trim();\n\nconst business_id = isPaystackChargeSuccess\n  ? String(raw.data?.metadata?.business_id || '').trim()\n  : String(raw.business_id || '').trim();\n\nconst order_id = isPaystackChargeSuccess\n  ? String(raw.data?.metadata?.order_id || '').trim()\n  : String(raw.order_id || '').trim();\n\nconst order_number = isPaystackChargeSuccess\n  ? String(raw.data?.metadata?.order_number || '').trim()\n  : String(raw.order_number || '').trim();\n\nconst provider = isPaystackChargeSuccess\n  ? 'paystack'\n  : String(raw.provider || 'mock').trim().toLowerCase();\n\nconst reference = isPaystackChargeSuccess\n  ? String(raw.data?.reference || '').trim()\n  : String(raw.reference || '').trim();\n\nconst paid_amount = isPaystackChargeSuccess\n  ? Number(raw.data?.amount) / 100\n  : Number(raw.paid_amount);\n\nconst currency = isPaystackChargeSuccess\n  ? String(raw.data?.currency || 'NGN').trim().toUpperCase()\n  : String(raw.currency || 'NGN').trim().toUpperCase();\n\nconst missing = [];\nif (!business_slug && !business_id) missing.push('business_slug or business_id');\nif (!order_id && !order_number) missing.push('order_id or order_number');\nif (!reference) missing.push('reference');\nif (!Number.isFinite(paid_amount) || paid_amount <= 0) missing.push('valid paid_amount');\n\nreturn [{\n  json: {\n    valid: missing.length === 0,\n    auth_failed: false,\n    ignore_event: false,\n    error: missing.length ? `Missing required field(s): ${missing.join(', ')}` : null,\n    business_slug,\n    business_id,\n    order_id,\n    order_number,\n    provider,\n    reference,\n    paid_amount,\n    currency,\n    raw_payload: JSON.stringify(raw)\n  }\n}];"
+      },
+      "id": "62a0a8db-6c53-40e7-9dca-5c88c41c4b6e",
+      "name": "Validate Payment Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -944,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-pay-valid",
+              "leftValue": "={{ Boolean($json.valid) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "7a39d483-49ad-4ace-875b-bd1a115fafb5",
+      "name": "Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -1408,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, workflow: 'WF-04A', reason: 'invalid_payload', error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ $json.auth_failed ? 401 : ($json.ignore_event ? 200 : 400) }}"
+        }
+      },
+      "id": "835e4b38-3004-4b89-b4c5-0d0d47b35da5",
+      "name": "Reply: Invalid Payload",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1184,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH biz AS (\n    SELECT id, name, slug, currency\n    FROM businesses\n    WHERE (NULLIF($2::text, '') IS NOT NULL AND id = NULLIF($2::text, '')::uuid)\n       OR (NULLIF($1::text, '') IS NOT NULL AND LOWER(slug) = LOWER($1::text))\n    LIMIT 1\n),\nord AS (\n    SELECT o.*\n    FROM orders o\n    JOIN biz b ON b.id = o.business_id\n    WHERE (NULLIF($3::text, '') IS NOT NULL AND o.id = NULLIF($3::text, '')::uuid)\n       OR (NULLIF($4::text, '') IS NOT NULL AND UPPER(o.order_number) = UPPER($4::text))\n    LIMIT 1\n),\nconv AS (\n    SELECT c.id AS conversation_id\n    FROM conversations c\n    JOIN ord o\n      ON o.business_id = c.business_id\n     AND o.customer_id = c.customer_id\n    ORDER BY c.last_message_at DESC NULLS LAST, c.id DESC\n    LIMIT 1\n),\neval AS (\n    SELECT\n        (SELECT id FROM biz) AS business_id,\n        (SELECT name FROM biz) AS business_name,\n        o.id AS order_id,\n        o.order_number,\n        o.customer_id,\n        o.status AS current_status,\n        o.total_amount AS expected_amount,\n        o.currency AS order_currency,\n        o.delivery_address,\n        (SELECT conversation_id FROM conv) AS conversation_id,\n        CASE\n            WHEN (SELECT id FROM biz) IS NULL THEN 'business_not_found'\n            WHEN o.id IS NULL THEN 'order_not_found'\n            WHEN o.status IN ('paid', 'processing', 'dispatched', 'completed') THEN 'already_paid'\n            WHEN o.status = 'cancelled' THEN 'order_cancelled'\n            WHEN $7::numeric <> o.total_amount OR UPPER($8::text) <> UPPER(o.currency) THEN 'amount_mismatch'\n            ELSE 'ready_to_commit'\n        END AS eval_status\n    FROM (SELECT 1) dummy\n    LEFT JOIN ord o ON TRUE\n),\nflag_fraud AS (\n    UPDATE orders\n    SET status = 'fraud_review',\n        updated_at = NOW()\n    WHERE id = (SELECT order_id FROM eval WHERE eval_status = 'amount_mismatch')\n      AND business_id = (SELECT business_id FROM eval WHERE eval_status = 'amount_mismatch')\n    RETURNING id\n),\ninserted_payment AS (\n    INSERT INTO payments (\n        business_id,\n        order_id,\n        provider,\n        reference,\n        expected_amount,\n        paid_amount,\n        currency,\n        status,\n        verified_at,\n        raw_response\n    )\n    SELECT\n        e.business_id,\n        e.order_id,\n        $5::text,\n        $6::text,\n        e.expected_amount,\n        $7::numeric,\n        UPPER($8::text),\n        'verified',\n        NOW(),\n        $9::jsonb\n    FROM eval e\n    WHERE e.eval_status = 'ready_to_commit'\n      AND NOT EXISTS (\n          SELECT 1\n          FROM payments p\n          WHERE p.business_id = e.business_id\n            AND p.reference = $6::text\n      )\n    RETURNING id, reference, status, verified_at\n),\nexisting_payment AS (\n    SELECT p.id, p.reference, p.status, p.verified_at\n    FROM payments p\n    JOIN eval e ON e.business_id = p.business_id\n    WHERE p.reference = $6::text\n    LIMIT 1\n)\nSELECT\n    e.business_id,\n    e.business_name,\n    e.order_id,\n    e.order_number,\n    e.customer_id,\n    e.conversation_id,\n    e.current_status,\n    e.expected_amount,\n    $7::numeric AS paid_amount,\n    e.order_currency,\n    e.delivery_address,\n    e.eval_status,\n    COALESCE((SELECT id FROM inserted_payment), (SELECT id FROM existing_payment)) AS payment_id,\n    $6::text AS payment_reference,\n    ((SELECT id FROM inserted_payment) IS NULL AND (SELECT id FROM existing_payment) IS NOT NULL) AS duplicate_reference\nFROM eval e;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_slug, $json.business_id, $json.order_id, $json.order_number, $json.provider, $json.reference, $json.paid_amount, $json.currency, $json.raw_payload ] }}"
+        }
+      },
+      "id": "5d16cfbd-ad10-4114-a9ff-7244f04d6e64",
+      "name": "Lookup Order & Record Payment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -1184,
+        16
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-ready-commit",
+              "leftValue": "={{ $json.eval_status }}",
+              "rightValue": "ready_to_commit",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f36c6f3c-2479-45da-9527-7d13637f07c8",
+      "name": "Ready to Commit Stock?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -976,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT commit_order_inventory($1::uuid, $2::uuid) AS commit_result;",
+        "options": {
+          "queryReplacement": "={{ [ $json.business_id, $json.order_id ] }}"
+        }
+      },
+      "id": "0ae81124-370d-49fc-9321-49ef7edfe624",
+      "name": "Commit Order Inventory",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -816,
+        32
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH updated_order AS (\n    UPDATE orders\n    SET status = 'paid',\n        updated_at = NOW()\n    WHERE id = $2::uuid\n      AND business_id = $1::uuid\n      AND $3::text = 'committed'\n    RETURNING id, order_number, status, total_amount, currency, delivery_address\n),\nupdated_conv AS (\n    UPDATE conversations\n    SET last_message_at = NOW(),\n        state = COALESCE(state, '{}'::jsonb) || jsonb_build_object(\n            'last_intent', 'PAYMENT_CONFIRMED',\n            'active_order', COALESCE(state->'active_order', '{}'::jsonb) || jsonb_build_object(\n                'order_id', $2::uuid,\n                'order_number', $6::text,\n                'status', 'paid',\n                'payment_reference', $7::text,\n                'paid_at', NOW()\n            ),\n            'updated_at', NOW()\n        )\n    WHERE NULLIF($4::text, '') IS NOT NULL\n      AND id = NULLIF($4::text, '')::uuid\n      AND business_id = $1::uuid\n      AND $3::text = 'committed'\n    RETURNING id\n),\ninserted_receipt AS (\n    INSERT INTO messages (\n        business_id,\n        conversation_id,\n        customer_id,\n        direction,\n        content,\n        metadata\n    )\n    SELECT\n        $1::uuid,\n        NULLIF($4::text, '')::uuid,\n        $5::uuid,\n        'outbound',\n        'Payment confirmed! Thank you for your order ' || $6::text || ' (' || $8::text || ' ' || TO_CHAR($9::numeric, 'FM999,999,990') || '). Reference: ' || $7::text || '. Your order is now being prepared for delivery to ' || COALESCE($10::text, 'your address') || '.',\n        jsonb_build_object(\n            'workflow', 'WF-04A',\n            'event', 'payment_confirmed',\n            'order_id', $2::uuid,\n            'order_number', $6::text,\n            'payment_reference', $7::text\n        )\n    WHERE $3::text = 'committed'\n      AND NULLIF($4::text, '') IS NOT NULL\n    RETURNING id\n),\nstock_snapshot AS (\n    SELECT jsonb_agg(\n        jsonb_build_object(\n            'variant_id', pv.id,\n            'sku', pv.sku,\n            'variant_name', pv.variant_name,\n            'quantity', pv.quantity,\n            'reserved_quantity', pv.reserved_quantity,\n            'available_quantity', pv.available_quantity\n        )\n    ) AS variants\n    FROM product_variants pv\n    WHERE pv.business_id = $1::uuid\n      AND pv.id IN (\n          SELECT variant_id\n          FROM order_items\n          WHERE order_id = $2::uuid\n            AND business_id = $1::uuid\n      )\n),\nbiz_cfg AS (\n    SELECT\n        name AS business_name,\n        COALESCE(NULLIF(settings->>'owner_telegram_chat_id', ''), '') AS owner_telegram_chat_id\n    FROM businesses\n    WHERE id = $1::uuid\n    LIMIT 1\n),\ncust AS (\n    SELECT\n        COALESCE(NULLIF(to_jsonb(c)->>'name', ''), 'Customer') AS customer_name,\n        COALESCE(NULLIF(to_jsonb(c)->>'phone', ''), '') AS customer_phone\n    FROM customers c\n    WHERE c.id = $5::uuid\n      AND c.business_id = $1::uuid\n    LIMIT 1\n),\norder_lines AS (\n    SELECT string_agg(\n        '• ' || COALESCE(NULLIF(to_jsonb(oi)->>'quantity', ''), NULLIF(to_jsonb(oi)->>'qty', ''), '1')\n        || 'x ' || COALESCE(NULLIF(to_jsonb(oi)->>'product_name', ''), NULLIF(pv.variant_name, ''), pv.sku, 'Item')\n        || CASE\n             WHEN NULLIF(pv.variant_name, '') IS NOT NULL\n              AND NULLIF(to_jsonb(oi)->>'product_name', '') IS NOT NULL\n              AND LOWER(to_jsonb(oi)->>'product_name') <> LOWER(pv.variant_name)\n             THEN ' (' || pv.variant_name || ')'\n             ELSE ''\n           END,\n        E'\\n'\n    ) AS items_summary\n    FROM order_items oi\n    LEFT JOIN product_variants pv\n      ON pv.id = oi.variant_id\n     AND pv.business_id = oi.business_id\n    WHERE oi.order_id = $2::uuid\n      AND oi.business_id = $1::uuid\n)\nSELECT\n    $3::text AS commit_result,\n    COALESCE((SELECT status FROM updated_order), (SELECT status FROM orders WHERE id = $2::uuid AND business_id = $1::uuid)) AS final_order_status,\n    (SELECT id FROM inserted_receipt) AS receipt_message_id,\n    COALESCE((SELECT variants FROM stock_snapshot), '[]'::jsonb) AS updated_stock,\n    COALESCE((SELECT business_name FROM biz_cfg), 'SellFlow Store') AS business_name,\n    COALESCE((SELECT owner_telegram_chat_id FROM biz_cfg), '') AS owner_telegram_chat_id,\n    COALESCE((SELECT customer_name FROM cust), 'Customer') AS customer_name,\n    COALESCE((SELECT customer_phone FROM cust), '') AS customer_phone,\n    COALESCE((SELECT items_summary FROM order_lines), '• See order details in Supabase') AS items_summary;",
+        "options": {
+          "queryReplacement": "={{ [ $('Lookup Order & Record Payment').first().json.business_id, $('Lookup Order & Record Payment').first().json.order_id, $json.commit_result, String($('Lookup Order & Record Payment').first().json.conversation_id || ''), $('Lookup Order & Record Payment').first().json.customer_id, $('Lookup Order & Record Payment').first().json.order_number, $('Lookup Order & Record Payment').first().json.payment_reference, $('Lookup Order & Record Payment').first().json.order_currency, $('Lookup Order & Record Payment').first().json.paid_amount, String($('Lookup Order & Record Payment').first().json.delivery_address || '') ] }}"
+        }
+      },
+      "id": "76e71ff2-950a-4b1b-a0d3-0aa887a89d79",
+      "name": "Mark Order Paid & Log Receipt",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -624,
+        32
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "SellFlow Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: $json.commit_result === 'committed' || $json.commit_result === 'already_committed', workflow: 'WF-04A', commit_result: $json.commit_result, order_id: $('Lookup Order & Record Payment').first().json.order_id, order_number: $('Lookup Order & Record Payment').first().json.order_number, order_status: $json.final_order_status, payment_id: $('Lookup Order & Record Payment').first().json.payment_id, payment_reference: $('Lookup Order & Record Payment').first().json.payment_reference, paid_amount: Number($('Lookup Order & Record Payment').first().json.paid_amount), currency: $('Lookup Order & Record Payment').first().json.order_currency, receipt_message_id: $json.receipt_message_id, updated_stock: $json.updated_stock }) }}",
+        "options": {}
+      },
+      "id": "a76d8aa8-b5f3-44a0-9f91-0dd40d93b55a",
+      "name": "Reply: Payment Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -432,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: $json.eval_status === 'already_paid', workflow: 'WF-04A', reason: $json.eval_status, order_id: $json.order_id, order_number: $json.order_number, order_status: $json.eval_status === 'amount_mismatch' ? 'fraud_review' : $json.current_status, expected_amount: $json.expected_amount ? Number($json.expected_amount) : null, paid_amount: Number($json.paid_amount), currency: $json.order_currency, payment_reference: $json.payment_reference }) }}",
+        "options": {}
+      },
+      "id": "2f615788-bf96-4193-9e47-d28d46d21e3d",
+      "name": "Reply: Skipped or Flagged",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -816,
+        256
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-newly-paid",
+              "leftValue": "={{ $json.commit_result }}",
+              "rightValue": "committed",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c5aab6b3-45f0-452c-9c2f-10d411e742b9",
+      "name": "Order Newly Paid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -576,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.owner_telegram_chat_id || 'REPLACE_WITH_TELEGRAM_ID' }}",
+        "text": "=💰 NEW PAID ORDER — {{ $json.business_name }}\n\nOrder: {{ $('Lookup Order & Record Payment').first().json.order_number }}\nAmount: {{ $('Lookup Order & Record Payment').first().json.order_currency }} {{ Number($('Lookup Order & Record Payment').first().json.paid_amount || 0).toLocaleString('en-NG') }}\nRef: {{ $('Lookup Order & Record Payment').first().json.payment_reference }}\n\nItems:\n{{ $json.items_summary }}\n\nDelivery: {{ $('Lookup Order & Record Payment').first().json.delivery_address || 'Not specified' }}\nCustomer: {{ $json.customer_name }} ({{ $json.customer_phone || 'No phone' }}){{ $json.customer_phone ? '\\nWhatsApp: https://wa.me/' + String($json.customer_phone).replace(/[^0-9]/g, '') : '' }}\n\nQuick action:\n/dispatch {{ $('Lookup Order & Record Payment').first().json.order_number }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        -352,
+        256
+      ],
+      "id": "dc562e27-94d1-473d-b62b-98b77869be3f",
+      "name": "Alert Owner: Paid Order",
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "webhookId": "2baf4629-7891-49c0-b10f-51a2ab6ee830",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawHeaders = ($json.headers && typeof $json.headers === 'object') ? $json.headers : {};\nconst headers = {};\nfor (const [k, v] of Object.entries(rawHeaders)) {\n  headers[String(k).toLowerCase()] = String(v ?? '').trim();\n}\n\nconst body = ($json.body && typeof $json.body === 'object') ? $json.body : $json;\nconst bodyStr = JSON.stringify(body);\n\nconst xSig = headers['x-paystack-signature'] || '';\nconst pSig = headers['paystack-signature'] || '';\n\nlet incoming_sig = '';\nlet string_to_sign = bodyStr;\n\nif (xSig) {\n  // Matches HMAC-SHA512(rawBody, sk_test_... / sk_live_...)\n  incoming_sig = xSig;\n  string_to_sign = bodyStr;\n} else if (pSig) {\n  // Fallback for timestamped Paystack-Signature (strips key-id prefix like whk_...:)\n  const parts = Object.fromEntries(\n    pSig.split(',').map(pair => {\n      const idx = pair.indexOf('=');\n      return idx === -1 ? [pair.trim(), ''] : [pair.slice(0, idx).trim(), pair.slice(idx + 1).trim()];\n    })\n  );\n  if (parts.t && parts.v1) {\n    string_to_sign = `${parts.t}.${bodyStr}`;\n    incoming_sig = parts.v1.includes(':') ? parts.v1.split(':').pop().trim() : parts.v1;\n  }\n}\n\nreturn [{\n  json: {\n    body,\n    headers,\n    incoming_sig,\n    has_signature: Boolean(incoming_sig),\n    string_to_sign\n  }\n}];"
+      },
+      "id": "66c5c9ce-21a1-45a5-acf5-c699954fc722",
+      "name": "Prepare Signature Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1264,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA512",
+        "value": "={{ $json.string_to_sign }}",
+        "dataPropertyName": "computed_hmac",
+        "secret": "REPLACE_WITH_PAYSTACK_SECRET_KEY"
+      },
+      "id": "3642012c-c309-42b8-8102-938b36a813c8",
+      "name": "Compute Paystack HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        -1088,
+        -192
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "54236308-55d7-470a-9a33-f0a368c8e813",
+              "leftValue": "={{ String($json.customer_phone || '').replace(/\\D/g, '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -352,
+        448
+      ],
+      "id": "ab8aa7f6-603b-4f7f-8e27-6f08a8335b3e",
+      "name": "Has Customer Phone?"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/REPLACE_WITH_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  messaging_product: \"whatsapp\",\n  to: String($json.customer_phone).replace(/\\D/g, ''),\n  type: \"text\",\n  text: {\n    body: `Payment confirmed! ✅\\n\\nHi ${$json.customer_name}, thank you for your order with ${$json.business_name}.\\n\\nOrder: ${$('Lookup Order & Record Payment').first().json.order_number}\\nAmount: ${$('Lookup Order & Record Payment').first().json.order_currency} ${Number($('Lookup Order & Record Payment').first().json.paid_amount || 0).toLocaleString('en-NG')}\\nRef: ${$('Lookup Order & Record Payment').first().json.payment_reference}\\n\\nItems:\\n${$json.items_summary}\\n\\nDelivery: ${$('Lookup Order & Record Payment').first().json.delivery_address || 'Not specified'}\\n\\nYour order is now being prepared and we will update you once it is dispatched.`\n  }\n}) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        -128,
+        448
+      ],
+      "id": "96616ecc-d5a5-4c00-8d50-1d1bd16cb355",
+      "name": "Send WhatsApp Receipt",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Meta WhatsApp Token"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Payment Webhook": {
+      "main": [
+        [
+          {
+            "node": "Prepare Signature Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Payment Payload": {
+      "main": [
+        [
+          {
+            "node": "Payload Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payload Valid?": {
+      "main": [
+        [
+          {
+            "node": "Lookup Order & Record Payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply: Invalid Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup Order & Record Payment": {
+      "main": [
+        [
+          {
+            "node": "Ready to Commit Stock?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ready to Commit Stock?": {
+      "main": [
+        [
+          {
+            "node": "Commit Order Inventory",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply: Skipped or Flagged",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Commit Order Inventory": {
+      "main": [
+        [
+          {
+            "node": "Mark Order Paid & Log Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Order Paid & Log Receipt": {
+      "main": [
+        [
+          {
+            "node": "Reply: Payment Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply: Payment Result": {
+      "main": [
+        [
+          {
+            "node": "Order Newly Paid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Order Newly Paid?": {
+      "main": [
+        [
+          {
+            "node": "Alert Owner: Paid Order",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Has Customer Phone?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Signature Check": {
+      "main": [
+        [
+          {
+            "node": "Compute Paystack HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Paystack HMAC": {
+      "main": [
+        [
+          {
+            "node": "Validate Payment Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Customer Phone?": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+  }
+}
