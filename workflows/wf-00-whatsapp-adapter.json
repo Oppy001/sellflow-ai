@@ -1,0 +1,405 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Route 1: Meta Webhook Verification (GET)\nMeta calls `GET /webhook/sellflow-whatsapp` once when you click **Verify and save**.\nVerify token: `YOUR_META_VERIFY_TOKEN`",
+        "height": 140,
+        "width": 520,
+        "color": 4
+      },
+      "id": "71f89434-36a2-42ce-949b-b75d9cdd4d56",
+      "name": "Sticky Note - Verification",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -64,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "path": "sellflow-whatsapp",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "b7ac0a41-676b-429a-8cfc-73700a3a791f",
+      "name": "GET Verification",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -32,
+        192
+      ],
+      "webhookId": "YOUR_META_VERIFY_TOKEN"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.query['hub.verify_token'] === 'YOUR_META_VERIFY_TOKEN' ? $json.query['hub.challenge'] : 'Forbidden' }}",
+        "options": {
+          "responseCode": "={{ $json.query['hub.verify_token'] === 'YOUR_META_VERIFY_TOKEN' ? 200 : 403 }}"
+        }
+      },
+      "id": "bfc68c9f-c3be-440d-8659-302c30bfa7f5",
+      "name": "Reply Challenge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        256,
+        192
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Route 2: Inbound WhatsApp -> WF-01 -> Reply (POST)\n1. Set your **WF-01** webhook URL & `business_id` in `Call WF-01 (SellFlow)`\n2. Paste your Meta Bearer token in `Mark as Read` & `Send WhatsApp Reply`\n3. Click **Save** and toggle **Active** before verifying in Meta",
+        "width": 760,
+        "color": 5
+      },
+      "id": "f79ac377-8cea-4dc6-8bca-6be39d1da869",
+      "name": "Sticky Note - Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -64,
+        368
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "sellflow-whatsapp",
+        "options": {}
+      },
+      "id": "096c4713-94cc-4ddd-81c4-85aee091b883",
+      "name": "Inbound WhatsApp",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -32,
+        560
+      ],
+      "webhookId": "sellflow-wa-post-inbound-2026"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\nconst value = body?.entry?.[0]?.changes?.[0]?.value;\n\n// Ignore delivery/read status callbacks so WF-01 only runs on real customer messages\nif (!value || !Array.isArray(value.messages) || value.messages.length === 0) {\n  return [{ json: { should_process: false, reason: 'status_or_empty' } }];\n}\n\nconst msg = value.messages[0];\nconst contact = value.contacts?.[0] || {};\nconst phoneNumberId = value.metadata?.phone_number_id || 'YOUR_PHONE_NUMBER_ID';\n\nlet customerText = '';\nif (msg.type === 'text') {\n  customerText = msg.text?.body?.trim() || '';\n} else if (msg.type === 'interactive') {\n  customerText =\n    msg.interactive?.button_reply?.title ||\n    msg.interactive?.list_reply?.title ||\n    '';\n} else if (msg.type === 'button') {\n  customerText = msg.button?.text || '';\n}\n\nreturn [\n  {\n    json: {\n      should_process: true,\n      unsupported_media: !customerText,\n      channel: 'whatsapp',\n      phone_number_id: phoneNumberId,\n      business_wa_id: value.metadata?.display_phone_number || '',\n      customer_phone: msg.from,\n      customer_name: contact.profile?.name || 'Customer',\n      message_id: msg.id,\n      message_type: msg.type,\n      customer_text: customerText,\n      timestamp: msg.timestamp || ''\n    }\n  }\n];"
+      },
+      "id": "ae31ece3-936a-4d56-8955-03173be418cb",
+      "name": "Parse Meta Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-should-process",
+              "leftValue": "={{ $json.should_process }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6d669c9c-d5fc-4da7-8b8b-78cfadab72fe",
+      "name": "Is Inbound Message?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        464,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v25.0/{{ $json.phone_number_id }}/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', status: 'read', message_id: $json.message_id }) }}",
+        "options": {}
+      },
+      "id": "646b05de-7af2-40d7-bd71-d7b95268e953",
+      "name": "Mark as Read",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        704,
+        432
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Meta WhatsApp Token"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-has-text",
+              "leftValue": "={{ $json.unsupported_media }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "14c43cf7-f292-4138-9fad-0ddf69c2daf5",
+      "name": "Has Text Content?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        704,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR-N8N-DOMAIN/webhook/sellflow-chat",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ business_slug: 'lagos-fashion-store', customer_phone: $json.customer_phone, customer_name: $json.customer_name, message: $json.customer_text, channel: 'whatsapp', channel_message_id: $json.message_id }) }}",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "a881519a-f099-499a-9cbd-fab4e44d1114",
+      "name": "Call WF-01 (SellFlow)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        560
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Meta WhatsApp Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const inbound = $('Parse Meta Payload').first().json;\nconst wf01 = $input.first().json || {};\n\n// Stay silent when WF-01 skips a duplicate retry or a human agent paused the bot\nif (wf01.skipped === true) {\n  return [];\n}\n\nconst replyText =\n  wf01.reply ||\n  wf01.response ||\n  wf01.message ||\n  wf01.output ||\n  wf01.text ||\n  wf01.data?.reply ||\n  '';\n\nif (!String(replyText).trim()) {\n  return [];\n}\n\nconst urlMatch = String(replyText).match(/https:\\/\\/checkout\\.paystack\\.com\\/[^\\s)]+/);\nconst paymentUrl =\n  wf01.payment_url ||\n  wf01.checkout_url ||\n  wf01.authorization_url ||\n  (urlMatch ? urlMatch[0] : null);\n\nlet waPayload;\n\nif (paymentUrl) {\n  const cleanBody = String(replyText)\n    .replace(paymentUrl, '')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n\n  waPayload = {\n    messaging_product: 'whatsapp',\n    recipient_type: 'individual',\n    to: inbound.customer_phone,\n    type: 'interactive',\n    interactive: {\n      type: 'cta_url',\n      body: {\n        text: (cleanBody || 'Tap below to complete your payment securely via Paystack.').slice(0, 1024)\n      },\n      footer: {\n        text: 'Stock held for 30 mins - Secured by Paystack'\n      },\n      action: {\n        name: 'cta_url',\n        parameters: {\n          display_text: 'Pay Now',\n          url: paymentUrl\n        }\n      }\n    }\n  };\n} else {\n  waPayload = {\n    messaging_product: 'whatsapp',\n    recipient_type: 'individual',\n    to: inbound.customer_phone,\n    type: 'text',\n    text: {\n      preview_url: false,\n      body: String(replyText).slice(0, 4096)\n    }\n  };\n}\n\nreturn [\n  {\n    json: {\n      phone_number_id: inbound.phone_number_id,\n      wa_payload: waPayload\n    }\n  }\n];"
+      },
+      "id": "4f89ac97-05ec-40b3-9f49-3fccb8ba8964",
+      "name": "Format WhatsApp Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1216,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const inbound = $('Parse Meta Payload').first().json;\n\nreturn [\n  {\n    json: {\n      phone_number_id: inbound.phone_number_id,\n      wa_payload: {\n        messaging_product: 'whatsapp',\n        recipient_type: 'individual',\n        to: inbound.customer_phone,\n        type: 'text',\n        text: {\n          preview_url: false,\n          body: 'Please send a text message so I can check live prices and stock for you.'\n        }\n      }\n    }\n  }\n];"
+      },
+      "id": "6808bbc1-a695-4824-9ab5-18cd4d48e084",
+      "name": "Format Media Fallback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        784
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v25.0/{{ $json.phone_number_id }}/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.wa_payload) }}",
+        "options": {}
+      },
+      "id": "16eb8042-4ed3-4bc7-845e-8d21584895c0",
+      "name": "Send WhatsApp Reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1488,
+        672
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Meta WhatsApp Token"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "GET Verification": {
+      "main": [
+        [
+          {
+            "node": "Reply Challenge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Inbound WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "Parse Meta Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Meta Payload": {
+      "main": [
+        [
+          {
+            "node": "Is Inbound Message?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Inbound Message?": {
+      "main": [
+        [
+          {
+            "node": "Mark as Read",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Has Text Content?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Text Content?": {
+      "main": [
+        [
+          {
+            "node": "Call WF-01 (SellFlow)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Media Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call WF-01 (SellFlow)": {
+      "main": [
+        [
+          {
+            "node": "Format WhatsApp Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format WhatsApp Reply": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Media Fallback": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
