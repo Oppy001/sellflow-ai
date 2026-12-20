@@ -1,0 +1,16 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local n8n exports or raw backups
+*.local.json
+backups/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
