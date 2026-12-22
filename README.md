@@ -2,7 +2,7 @@
 
 An end-to-end conversational commerce and order-fulfillment automation system built on **WhatsApp Cloud API**, **n8n**, **Supabase (PostgreSQL)**, **Google Gemini**, **Paystack**, and **Telegram**.
 
-SellFlow AI lets customers browse inventory, manage carts, reserve stock atomically, pay via Paystack, check order status and history, recover abandoned checkouts, and escalate to a human operator without overselling, losing payment events, or hallucinating prices.
+SellFlow AI is designed to prevent inventory overselling, handle payment events reliably, and provide product information based on live database records while letting customers browse inventory, manage carts, pay via Paystack, check order status and history, recover abandoned checkouts, and escalate to a human operator.
 
 ---
 
@@ -113,11 +113,6 @@ Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/p
 | :---: | :---: |
 | ![Telegram Human Escalation](assets/screenshots/telegram-human-escalation.jpg) | ![AI Guardrails Showcase](assets/screenshots/ai-guardrails-showcase.png) |
 
-
-| Telegram Human Escalation | AI Guardrails Showcase |
-| :---: | :---: |
-| ![Telegram Human Escalation](assets/screenshots/telegram-human-escalation.jpg) | ![AI Guardrails Showcase](assets/screenshots/ai-guardrails-showcase.png) |
-
 ---
 
 ## Security and Configuration Notes
@@ -144,16 +139,8 @@ Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/p
 
 ---
 
-## Access and Demonstration
-
-SellFlow AI is a privately maintained project. This repository showcases its architecture, workflow documentation, database design, and implementation screenshots.
-
-The complete implementation and deployment configuration are not publicly available. For a project walkthrough or technical discussion, please get in touch.
-
----
-
 ## Contact
 
 **Ayoola Peter Olamilekan**
 * GitHub: [Oppy001](https://github.com/Oppy001)
-* LinkedIn: linkedin.com/in/peter-ayoola-61079a28a/
+* [LinkedIn](https://linkedin.com/in/peter-ayoola-61079a28a/)
