@@ -132,4 +132,4 @@ The complete implementation and deployment configuration are not publicly availa
 
 **Ayoola Peter Olamilekan**
 * GitHub: [Oppy001](https://github.com/Oppy001)
-* LinkedIn: [linkedin.com/in/peter-ayoola-61079a28a/]
+* LinkedIn: linkedin.com/in/peter-ayoola-61079a28a/
