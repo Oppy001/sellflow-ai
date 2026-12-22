@@ -86,9 +86,33 @@ Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/p
 
 ### Operations, Fulfillment and Escalation
 
-| Telegram Ops Workflow (`WF-06`) | Telegram Ops Result (`WF-06`) | WhatsApp Status Notifications |
-| :---: | :---: | :---: |
-| ![WF-06 Telegram Ops Workflow](assets/screenshots/wf-06-telegram-ops-workflow.jpg) | ![WF-06 Telegram Ops Result](assets/screenshots/wf-06-telegram-ops-result.jpg) | ![WhatsApp Status Notifications](assets/screenshots/whatsapp-status-notifications.jpg) |
+<table>
+  <tr>
+    <th>Telegram Ops Result (<code>WF-06</code>)</th>
+    <th>Telegram Ops Workflow (<code>WF-06</code>)</th>
+  </tr>
+  <tr>
+    <td rowspan="3" align="center" valign="middle">
+      <img src="assets/screenshots/wf-06-telegram-ops-result.jpg" alt="WF-06 Telegram Ops Result" />
+    </td>
+    <td align="center">
+      <img src="assets/screenshots/wf-06-telegram-ops-workflow.jpg" alt="WF-06 Telegram Ops Workflow" />
+    </td>
+  </tr>
+  <tr>
+    <th>WhatsApp Status Notifications</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="assets/screenshots/whatsapp-status-notifications.jpg" alt="WhatsApp Status Notifications" />
+    </td>
+  </tr>
+</table>
+
+| Telegram Human Escalation | AI Guardrails Showcase |
+| :---: | :---: |
+| ![Telegram Human Escalation](assets/screenshots/telegram-human-escalation.jpg) | ![AI Guardrails Showcase](assets/screenshots/ai-guardrails-showcase.png) |
+
 
 | Telegram Human Escalation | AI Guardrails Showcase |
 | :---: | :---: |
