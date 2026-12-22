@@ -1,6 +1,6 @@
 # SellFlow AI
 
-Production-grade conversational commerce and order-fulfillment automation built on **WhatsApp Cloud API**, **n8n**, **Supabase (PostgreSQL)**, **Google Gemini**, **Paystack**, and **Telegram**.
+An end-to-end conversational commerce and order-fulfillment automation system built on **WhatsApp Cloud API**, **n8n**, **Supabase (PostgreSQL)**, **Google Gemini**, **Paystack**, and **Telegram**.
 
 SellFlow AI lets customers browse inventory, manage carts, reserve stock atomically, pay via Paystack, check order status and history, recover abandoned checkouts, and escalate to a human operator without overselling, losing payment events, or hallucinating prices.
 
@@ -35,7 +35,7 @@ SellFlow AI lets customers browse inventory, manage carts, reserve stock atomica
 
 ## Database and Concurrency Design
 
-Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/pgSQL functions** to guarantee data integrity and prevent overselling under concurrent traffic.
+Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/pgSQL functions** designed to maintain data integrity and prevent overselling through database-level stock reservations and row locking.
 
 ### Tables (12)
 * `Businesses`
@@ -117,3 +117,19 @@ Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/p
 * **AI / NLP:** Google Gemini API
 * **Messaging:** WhatsApp Cloud API (Meta) and Telegram Bot API
 * **Payments:** Paystack (checkout initialization + webhook verification)
+
+---
+
+## Access and Demonstration
+
+SellFlow AI is a privately maintained project. This repository showcases its architecture, workflow documentation, database design, and implementation screenshots.
+
+The complete implementation and deployment configuration are not publicly available. For a project walkthrough or technical discussion, please get in touch.
+
+---
+
+## Contact
+
+**Ayoola Peter Olamilekan**
+* GitHub: [Oppy001](https://github.com/Oppy001)
+* LinkedIn: [linkedin.com/in/peter-ayoola-61079a28a/]
