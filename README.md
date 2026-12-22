@@ -125,7 +125,7 @@ Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/p
 
 ## Roadmap
 
-* **Merchant Web Dashboard**: V1 uses the Telegram Ops Bot (`WF-06`) to validate order fulfillment, sales reporting, and state transitions end-to-end with zero frontend bottleneck. The next phase migrates these operations into a dedicated web dashboard for a cleaner, more professional merchant workspace backed by the exact same PostgreSQL database and n8n automation backbone.
+* **Merchant Web Dashboard**: V1 uses the Telegram Ops Bot (`WF-06`) for order fulfillment, sales reporting, and order status management. A dedicated merchant web dashboard is planned for the next phase, backed by the same PostgreSQL database and n8n automation layer.
 
 ---
 
