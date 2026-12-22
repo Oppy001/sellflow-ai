@@ -68,7 +68,7 @@ Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/p
 
 | Router and Intent (`WF-01`) | Search and Checkout (`WF-02` / `WF-03`) | Payment and Sweeper (`WF-04A` / `WF-05A`) |
 | :---: | :---: | :---: |
-| ![WF-01 Router and Intent](assets/screenshots/wf-01-router-intent.jpg) | ![WF-02 and WF-03 Search and Checkout](assets/screenshots/wf-02-wf-03-search-checkout.jpg) | ![WF-04A and WF-05A Payment and Sweeper](assets/screenshots/wf-04a-wf-05a-payment-sweeper.jpg) |
+| ![WF-01 Router and Intent](assets/screenshots/wf-01-router-intent.jpg) | ![WF-02 and WF-03 Search and Checkout](assets/screenshots/wf-02-wf-03-search-checkout.png) | ![WF-04A and WF-05A Payment and Sweeper](assets/screenshots/wf-04a-wf-05a-payment-sweeper.jpg) |
 
 ### Live WhatsApp End-to-End Flows
 
