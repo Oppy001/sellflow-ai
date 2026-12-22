@@ -2,7 +2,7 @@
 
 Production-grade conversational commerce and order-fulfillment automation built on **WhatsApp Cloud API**, **n8n**, **Supabase (PostgreSQL)**, **Google Gemini**, **Paystack**, and **Telegram**.
 
-SellFlow AI lets customers browse inventory, manage carts, reserve stock atomically, pay via Paystack, receive automated order status updates, cancel orders, and escalate to a human operator without overselling, losing payment events, or hallucinating prices.
+SellFlow AI lets customers browse inventory, manage carts, reserve stock atomically, pay via Paystack, check order status and history, recover abandoned checkouts, and escalate to a human operator without overselling, losing payment events, or hallucinating prices.
 
 ---
 
@@ -10,10 +10,10 @@ SellFlow AI lets customers browse inventory, manage carts, reserve stock atomica
 
 ![SellFlow AI System Overview](assets/architecture/system-overview.png)
 
-* **Event Ingestion and Routing (`WF-01`)**: Normalizes incoming WhatsApp webhooks, deduplicates retries, maintains session state, and routes intents via Google Gemini.
-* **Catalog, Cart and Atomic Checkout (`WF-02`, `WF-03`)**: Queries live inventory, manages shopping carts, and reserves stock inside PostgreSQL transactions before generating a Paystack checkout link.
-* **Payment Verification and Recovery (`WF-04a`, `WF-05a`)**: Verifies Paystack webhook signatures, finalizes paid orders, and runs a scheduled sweeper to release expired stock holds from abandoned checkouts.
-* **Operations and Fulfillment (`WF-06`, Notifications, Escalation)**: Runs merchant fulfillment commands (`/orders`, `/sales`, `/dispatch`, `/complete`) via Telegram, pushes real-time status updates (`Paid`, `Dispatched`, `Completed`) back to WhatsApp, and escalates complex queries to human operators.
+* **Webhook Adapter and AI Routing (`WF-00`, `WF-01`)**: Ingests and normalizes incoming WhatsApp webhooks, deduplicates retries, maintains conversation state, classifies user intent with Google Gemini, and routes messages to the right downstream workflow.
+* **Product Search, Cart and Atomic Checkout (`WF-02`, `WF-03`)**: Searches the catalog against live stock levels, manages shopping carts, and reserves variant stock inside PostgreSQL transactions before generating a Paystack checkout link.
+* **Payment Verification, Order Tracking and Recovery (`WF-04A`, `WF-04B`, `WF-05A`)**: Verifies Paystack webhook signatures, commits reserved inventory on confirmed payment, serves live order status and history, and runs a scheduled sweeper to release expired reservations and recover dropped chats.
+* **Support and Merchant Operations (`WF-05B`, `WF-06`)**: Handles FAQs and human escalation, while giving the business owner live Telegram commands (`/orders`, `/sales`, `/dispatch`, `/complete`) that push real-time status updates (`Paid`, `Dispatched`, `Completed`) back to WhatsApp.
 
 ---
 
@@ -21,21 +21,40 @@ SellFlow AI lets customers browse inventory, manage carts, reserve stock atomica
 
 | Workflow | Responsibility |
 | :--- | :--- |
-| **WF-01** | WhatsApp webhook ingestion, deduplication, intent classification, and routing |
-| **WF-02** | Product search, catalog browsing, and cart management |
-| **WF-03** | Atomic stock reservation and Paystack checkout link generation |
-| **WF-04a** | Paystack webhook signature verification and order confirmation |
-| **WF-05a** | Scheduled sweeper to expire unpaid holds and restore available stock |
-| **WF-06** | Telegram Ops Bot (`/orders`, `/sales`, `/dispatch`, `/complete`) |
-| **Escalation** | Human handoff notifications and live agent takeover via Telegram |
-| **Guardrails** | Strict catalog/pricing grounding and prompt-injection / off-topic rejection |
-| **Notifications** | Automated order status updates (`Paid`, `Dispatched`, `Completed`) pushed to WhatsApp |
+| **WF-00** | WhatsApp webhook adapter and message handling |
+| **WF-01** | Receptionist, AI intent classification, and routing |
+| **WF-02** | Product search and live stock checking |
+| **WF-03** | Cart, checkout, and stock reservation |
+| **WF-04A** | Paystack payment verification and inventory commitment |
+| **WF-04B** | Order status and history |
+| **WF-05A** | Expired stock reservations and chat recovery |
+| **WF-05B** | FAQs and human escalation |
+| **WF-06** | Business-owner Telegram operations |
 
 ---
 
 ## Database and Concurrency Design
 
-Built on **12 Supabase (PostgreSQL) tables** covering catalog, inventory, carts, orders, payments, sessions, audit logs, and escalation tickets, backed by **3 custom PL/pgSQL functions** to handle atomic stock reservation, expiration release, and idempotent payment verification under concurrent traffic.
+Built on **12 Supabase (PostgreSQL) tables**, **9 indexes**, and **3 custom PL/pgSQL functions** to guarantee data integrity and prevent overselling under concurrent traffic.
+
+### Tables (12)
+* `Businesses`
+* `Customers`
+* `Conversations`
+* `Messages`
+* `Products`
+* `Product variants`
+* `Carts`
+* `Cart items`
+* `Orders`
+* `Order items`
+* `Inventory reservations`
+* `Payments`
+
+### PL/pgSQL Functions (3)
+* `reserve_variant_stock`: Temporarily reserves available stock during checkout to prevent double-selling.
+* `commit_order_inventory`: Permanently commits reserved inventory after Paystack payment verification.
+* `release_expired_reservations`: Releases stock holds from expired or abandoned checkouts so inventory returns to available supply.
 
 | Database Schema | PL/pgSQL Functions |
 | :---: | :---: |
@@ -47,9 +66,9 @@ Built on **12 Supabase (PostgreSQL) tables** covering catalog, inventory, carts,
 
 ### Core Automation Workflows
 
-| Router and Intent (`WF-01`) | Search and Checkout (`WF-02` / `WF-03`) | Payment and Sweeper (`WF-04a` / `WF-05a`) |
+| Router and Intent (`WF-01`) | Search and Checkout (`WF-02` / `WF-03`) | Payment and Sweeper (`WF-04A` / `WF-05A`) |
 | :---: | :---: | :---: |
-| ![WF-01 Router and Intent](assets/screenshots/wf-01-router-intent.jpg) | ![WF-02 and WF-03 Search and Checkout](assets/screenshots/wf-02-wf-03-search-checkout.jpg) | ![WF-04a and WF-05a Payment and Sweeper](assets/screenshots/wf-04a-wf-05a-payment-sweeper.jpg) |
+| ![WF-01 Router and Intent](assets/screenshots/wf-01-router-intent.jpg) | ![WF-02 and WF-03 Search and Checkout](assets/screenshots/wf-02-wf-03-search-checkout.jpg) | ![WF-04A and WF-05A Payment and Sweeper](assets/screenshots/wf-04a-wf-05a-payment-sweeper.jpg) |
 
 ### Live WhatsApp End-to-End Flows
 
@@ -66,6 +85,14 @@ Built on **12 Supabase (PostgreSQL) tables** covering catalog, inventory, carts,
 | Telegram Human Escalation | AI Guardrails Showcase |
 | :---: | :---: |
 | ![Telegram Human Escalation](assets/screenshots/telegram-human-escalation.jpg) | ![AI Guardrails Showcase](assets/screenshots/ai-guardrails-showcase.png) |
+
+---
+
+## Security and Configuration Notes
+
+* **Database Access and Multi-Tenancy**: `database/schema.sql` does not currently enable PostgreSQL Row Level Security (RLS). While database access is restricted through the backend automation layer, tenant isolation via RLS policies should be enabled before deploying this schema as shared multi-tenant production infrastructure.
+* **Webhook Verification**: Incoming payment events are verified against Paystack webhook signatures before any inventory commitment or order confirmation occurs.
+* **Secrets Management**: API keys, webhook secrets, and database credentials are excluded from version control and configured through environment variables and n8n credentials.
 
 ---
 
